@@ -14,6 +14,7 @@ Welcome to **Tools**, a suite of Python command-line utilities for FFmpeg-based 
 - **Implemented Features**
   - [Implemented Features Index](file:///p:/Tools/docs/implemented/INDEX.md)
   - [2026-10-27 Media Tools Feature Record](file:///p:/Tools/docs/implemented/2026-10-27-media-tools.md)
+  - [2026-11-05 GUI Application](file:///p:/Tools/docs/implemented/2026-11-05-gui-app.md)
 - **Work Tracking**
   - [Roadmap](file:///p:/Tools/docs/planned/ROADMAP.md)
   - [Backlog](file:///p:/Tools/docs/planned/BACKLOG.md)

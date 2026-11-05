@@ -6,3 +6,7 @@ out/
 failed.txt
 pass.log*
 .venv/
+
+# PyInstaller
+build/
+dist/

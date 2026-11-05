@@ -10,6 +10,8 @@ Tools/
 ├── Merge/
 │   ├── merger.py            # Stream multiplexer (video copy + AAC audio)
 │   └── Notes.txt            # Quick instruction notes
+├── app.py                   # GUI application (customtkinter) wrapping Compress & Merge tools
+├── Media Tools.bat          # Launcher batch file for the GUI
 ├── README.md                # Project documentation & usage instructions
 └── docs/                    # Persistent documentation
 ```
@@ -18,3 +20,19 @@ Tools/
 - **FFmpeg Detection**: Scripts employ `shutil.which("ffmpeg")` to inspect system PATH, falling back dynamically to `imageio_ffmpeg.get_ffmpeg_exe()`.
 - **Progress Reporting**: `compress_video.py` streams `-progress pipe:1` from FFmpeg stdout to calculate microsecond completion, rendering dynamic ASCII progress bars and ETA estimates.
 - **Batch Resiliency**: `batch.py` writes output to a staging `.part.mp4` file and atomically renames it upon successful encoding, writing failures to `failed.txt`.
+- **GUI Subsystem** (`app.py`):
+  - Built with `customtkinter` for a modern dark-mode Windows interface.
+  - **Compress Video tab**: Browse input/output files, 3 compression modes (Reduce by %, Target size GB, CRF), preset selector, real-time progress bar with ETA, cancel button.
+  - **Merge Audio+Video tab**: Browse video/audio/output files, shortest-stream checkbox, bitrate selector.
+  - **Task Queue tab**: Enqueue multiple compress or merge jobs and process them sequentially.
+    - "+ Add Compress Job" / "+ Add Merge Job" buttons open configuration dialogs.
+    - Scrollable job list showing status badges (Pending/Running/Done/Failed/Cancelled), type badges (COMPRESS/MERGE), and description.
+    - Pending jobs can be removed with an ✕ button.
+    - "▶ Start Queue" processes all pending jobs one at a time; "Cancel" stops the current job and marks remaining as Cancelled; "Clear Done" removes completed/failed/cancelled entries.
+    - Own progress bar and status label, independent from the Compress and Merge tabs.
+    - Jobs reuse the same FFmpeg logic and `_run_ffmpeg` method as the direct tabs.
+    - `QueueJob` dataclass tracks each job's state: id, type, status, description, params, result.
+  - Shared scrollable log area for real-time FFmpeg output.
+  - FFmpeg execution runs on a background thread (`threading.Thread`) to keep the UI responsive; a cancel button terminates the subprocess.
+  - Uses `subprocess.CREATE_NO_WINDOW` flag to suppress console pop-ups on Windows.
+  - Auto-fills output filename when selecting an input file.
