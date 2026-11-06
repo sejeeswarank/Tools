@@ -30,12 +30,14 @@ AUDIO_KBPS = 128
 PRESETS = ["ultrafast", "veryfast", "faster", "fast", "medium", "slow", "slower"]
 CRF_RANGE = (18, 35)
 APP_TITLE = "Media Tools"
-APP_SIZE = "820x680"
+APP_SIZE = "880x760"
 VIDEO_EXTS = ("*.mp4", "*.mkv", "*.avi", "*.mov", "*.webm", "*.ts", "*.flv")
 
-# ─── FFmpeg helpers (shared with CLI scripts) ─────────────────────────────────
+# FFmpeg process creation flags — hide window + high priority
+_FF_FLAGS = subprocess.CREATE_NO_WINDOW | subprocess.HIGH_PRIORITY_CLASS
 
-# Cache encoder list so we only spawn FFmpeg once per session
+# ─── FFmpeg helpers ───────────────────────────────────────────────────────────
+
 _ffmpeg_cache: dict = {}
 
 
@@ -54,7 +56,6 @@ def get_ffmpeg() -> str:
 
 
 def _get_encoder_list(ffmpeg: str) -> str:
-    """Fetch and cache the full encoder list from FFmpeg (one-time cost)."""
     if "encoders" not in _ffmpeg_cache:
         r = subprocess.run(
             [ffmpeg, "-hide_banner", "-encoders"],
@@ -96,38 +97,85 @@ def file_size_str(path: str) -> str:
     return f"{size / 1e6:.1f} MB"
 
 
-# ─── Theme / styling ─────────────────────────────────────────────────────────
+# ─── Windows process suspend / resume ─────────────────────────────────────────
+
+def _suspend_process(pid: int):
+    """Suspend all threads in a process (Windows NtSuspendProcess)."""
+    try:
+        handle = ctypes.windll.kernel32.OpenProcess(0x0800, False, pid)
+        if handle:
+            ctypes.windll.ntdll.NtSuspendProcess(handle)
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _resume_process(pid: int):
+    """Resume a suspended process (Windows NtResumeProcess)."""
+    try:
+        handle = ctypes.windll.kernel32.OpenProcess(0x0800, False, pid)
+        if handle:
+            ctypes.windll.ntdll.NtResumeProcess(handle)
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+# ─── Theme ────────────────────────────────────────────────────────────────────
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 
-# ─── Per-task cancel context ──────────────────────────────────────────────────
+# ─── Per-task context (cancel + pause) ────────────────────────────────────────
 class TaskContext:
-    """Independent cancel/process state for one running task."""
+    """Independent cancel/pause/process state for one running task."""
     def __init__(self):
         self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
         self.proc: subprocess.Popen | None = None
+        self._pause_start: float = 0.0
+        self.pause_total: float = 0.0  # cumulative seconds spent paused
 
     def cancel(self):
         self.cancel_event.set()
+        # resume first if paused, then kill
+        if self.pause_event.is_set() and self.proc:
+            _resume_process(self.proc.pid)
+            self.pause_event.clear()
         if self.proc:
             self.proc.kill()
+
+    def pause(self):
+        if not self.pause_event.is_set() and self.proc:
+            self.pause_event.set()
+            self._pause_start = time.time()
+            _suspend_process(self.proc.pid)
+
+    def resume(self):
+        if self.pause_event.is_set() and self.proc:
+            self.pause_total += time.time() - self._pause_start
+            self._pause_start = 0.0
+            self.pause_event.clear()
+            _resume_process(self.proc.pid)
 
     @property
     def cancelled(self):
         return self.cancel_event.is_set()
 
+    @property
+    def paused(self):
+        return self.pause_event.is_set()
 
-# ─── Queue Job model ─────────────────────────────────────────────────────────
+
+# ─── Compress queue job model ─────────────────────────────────────────────────
 @dataclass
 class QueueJob:
-    """Represents one queued compress or merge job."""
+    """One queued compress job."""
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
-    job_type: str = ""          # "compress" | "merge"
-    status: str = "Pending"     # Pending | Running | Done | Failed | Cancelled
-    description: str = ""       # Short summary shown in list
-    params: dict = field(default_factory=dict)   # all params the worker needs
-    result: str = ""            # final status message
+    status: str = "Pending"       # Pending | Running | Done | Failed | Cancelled
+    description: str = ""
+    params: dict = field(default_factory=dict)
+    result: str = ""
 
 
 # ─── App Window ───────────────────────────────────────────────────────────────
@@ -137,33 +185,43 @@ class App(ctk.CTk):
 
         self.title(APP_TITLE)
         self.geometry(APP_SIZE)
-        self.minsize(750, 600)
+        self.minsize(800, 650)
         self._set_icon()
+        self._boost_priority()
 
-        # Per-tab busy flags (independent — allows concurrent tasks)
+        # Compress state
         self._comp_busy = False
-        self._merge_busy = False
-        self._queue_busy = False
-        self._queue_jobs: list[QueueJob] = []
+        self._comp_queue_jobs: list[QueueJob] = []
 
-        # ── Tab view ──────────────────────────────────────────────────────
+        # Merge state — list of active/finished task dicts
+        self._merge_tasks: list[dict] = []
+
+        # ── Tab view (only 2 tabs now) ────────────────────────────────────
         self.tabs = ctk.CTkTabview(self, anchor="nw")
         self.tabs.pack(fill="both", expand=True, padx=12, pady=(8, 0))
 
         self._build_compress_tab()
         self._build_merge_tab()
-        self._build_queue_tab()
 
         # ── Shared log area ───────────────────────────────────────────────
-        self.log = ctk.CTkTextbox(self, height=140, font=ctk.CTkFont(family="Consolas", size=12))
+        self.log = ctk.CTkTextbox(self, height=100, font=ctk.CTkFont(family="Consolas", size=12))
         self.log.pack(fill="x", padx=12, pady=(4, 10))
         self.log.configure(state="disabled")
-
         self._log("Ready.  FFmpeg: " + (get_ffmpeg() or "NOT FOUND"))
+
+    # ── Priority boost ────────────────────────────────────────────────────
+    def _boost_priority(self):
+        """Set app process to Above Normal priority for better throughput."""
+        try:
+            ABOVE_NORMAL = 0x00008000
+            ctypes.windll.kernel32.SetPriorityClass(
+                ctypes.windll.kernel32.GetCurrentProcess(), ABOVE_NORMAL
+            )
+        except Exception:
+            pass
 
     # ── Icon helper ───────────────────────────────────────────────────────
     def _set_icon(self):
-        """Set taskbar/title icon on Windows."""
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MediaTools")
         except Exception:
@@ -189,7 +247,7 @@ class App(ctk.CTk):
         self.log.configure(state="disabled")
 
     # ══════════════════════════════════════════════════════════════════════
-    #  COMPRESS TAB
+    #  COMPRESS TAB  (single / batch + inline queue)
     # ══════════════════════════════════════════════════════════════════════
     def _build_compress_tab(self):
         tab = self.tabs.add("  Compress Video  ")
@@ -219,14 +277,13 @@ class App(ctk.CTk):
         row = ctk.CTkFrame(self.comp_single_frame, fg_color="transparent")
         row.pack(fill="x", pady=4)
         ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
-        self.comp_output = ctk.CTkEntry(row, placeholder_text="Save as…")
+        self.comp_output = ctk.CTkEntry(row, placeholder_text="Auto-filled from input (or Browse)…")
         self.comp_output.pack(side="left", fill="x", expand=True, padx=(4, 4))
         ctk.CTkButton(row, text="Browse", width=80,
                       command=self._browse_comp_output).pack(side="right")
 
-        # ── Batch-folder frame ────────────────────────────────────────────
+        # ── Batch-folder frame (hidden by default) ────────────────────────
         self.comp_batch_frame = ctk.CTkFrame(tab, fg_color="transparent")
-        # (not packed yet — hidden by default)
 
         row = ctk.CTkFrame(self.comp_batch_frame, fg_color="transparent")
         row.pack(fill="x", pady=(4, 4))
@@ -236,11 +293,11 @@ class App(ctk.CTk):
         ctk.CTkButton(row, text="Browse", width=80,
                       command=self._browse_comp_folder).pack(side="right")
 
-        batch_info = ctk.CTkLabel(self.comp_batch_frame,
-                                  text="Compresses all .mp4 files → subfolder 'out/'.  "
-                                       "Uses NVENC GPU if available, skips already-done files.",
-                                  text_color="gray", wraplength=650, justify="left")
-        batch_info.pack(anchor="w", pady=(2, 4))
+        ctk.CTkLabel(self.comp_batch_frame,
+                     text="Compresses all .mp4 files → subfolder 'out/'.  "
+                          "Uses NVENC GPU if available, skips already-done files.",
+                     text_color="gray", wraplength=650, justify="left"
+                     ).pack(anchor="w", pady=(2, 4))
 
         # ── Mode selection (single-file only) ─────────────────────────────
         self.comp_mode_frame = ctk.CTkFrame(tab)
@@ -254,7 +311,6 @@ class App(ctk.CTk):
         modes_row = ctk.CTkFrame(self.comp_mode_frame, fg_color="transparent")
         modes_row.pack(fill="x", padx=10, pady=(0, 8))
 
-        # Percentage
         pct_col = ctk.CTkFrame(modes_row, fg_color="transparent")
         pct_col.pack(side="left", expand=True, fill="x")
         ctk.CTkRadioButton(pct_col, text="Reduce by %", variable=self.comp_mode,
@@ -266,7 +322,6 @@ class App(ctk.CTk):
         self.comp_reduce_label.pack(anchor="w", padx=24)
         self.comp_reduce.configure(command=self._update_reduce_label)
 
-        # Target size
         size_col = ctk.CTkFrame(modes_row, fg_color="transparent")
         size_col.pack(side="left", expand=True, fill="x")
         ctk.CTkRadioButton(size_col, text="Target Size (GB)", variable=self.comp_mode,
@@ -274,7 +329,6 @@ class App(ctk.CTk):
         self.comp_target = ctk.CTkEntry(size_col, placeholder_text="e.g. 2.0", width=100)
         self.comp_target.pack(anchor="w", padx=24, pady=4)
 
-        # CRF
         crf_col = ctk.CTkFrame(modes_row, fg_color="transparent")
         crf_col.pack(side="left", expand=True, fill="x")
         ctk.CTkRadioButton(crf_col, text="CRF (Constant Quality)", variable=self.comp_mode,
@@ -297,41 +351,72 @@ class App(ctk.CTk):
         ctk.CTkLabel(preset_row, text="(slower → better quality per byte)",
                      text_color="gray").pack(side="left", padx=8)
 
-        # ── Progress bar ──────────────────────────────────────────────────
+        # ── Progress bar (shared by immediate + queue) ────────────────────
         self.comp_progress = ctk.CTkProgressBar(tab)
         self.comp_progress.pack(fill="x", pady=(6, 2))
         self.comp_progress.set(0)
         self.comp_status = ctk.CTkLabel(tab, text="", text_color="gray")
         self.comp_status.pack(anchor="w")
 
-        # ── Buttons ───────────────────────────────────────────────────────
+        # ── Button row ────────────────────────────────────────────────────
         btn_row = ctk.CTkFrame(tab, fg_color="transparent")
-        btn_row.pack(fill="x", pady=(4, 6))
+        btn_row.pack(fill="x", pady=(4, 4))
         self.comp_run_btn = ctk.CTkButton(btn_row, text="▶  Compress", width=160,
                                           height=38, font=ctk.CTkFont(size=14, weight="bold"),
                                           command=self._run_compress)
         self.comp_run_btn.pack(side="left")
+        self.comp_add_btn = ctk.CTkButton(btn_row, text="+ Queue", width=100,
+                                          height=38, fg_color="#555555", hover_color="#666666",
+                                          command=self._comp_add_to_queue)
+        self.comp_add_btn.pack(side="left", padx=8)
         self.comp_cancel_btn = ctk.CTkButton(btn_row, text="Cancel", width=100, height=38,
                                              fg_color="#c0392b", hover_color="#e74c3c",
                                              command=self._cancel_compress, state="disabled")
-        self.comp_cancel_btn.pack(side="left", padx=8)
+        self.comp_cancel_btn.pack(side="left")
 
-        self._mode_changed()  # set initial widget state
-        self._comp_type_changed()  # show/hide single vs batch
+        # ── Queue section (single-file mode only) ─────────────────────────
+        self.comp_queue_section = ctk.CTkFrame(tab, fg_color="transparent")
+        self.comp_queue_section.pack(fill="both", expand=True, pady=(4, 0))
 
-    # ── Compress tab helpers ──────────────────────────────────────────────
+        q_header = ctk.CTkFrame(self.comp_queue_section, fg_color="transparent")
+        q_header.pack(fill="x")
+        ctk.CTkLabel(q_header, text="Queue",
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        self.comp_q_start_btn = ctk.CTkButton(
+            q_header, text="▶ Start", width=80, height=28,
+            font=ctk.CTkFont(size=12), command=self._comp_queue_start)
+        self.comp_q_start_btn.pack(side="left", padx=8)
+        ctk.CTkButton(q_header, text="Clear Done", width=90, height=28,
+                      fg_color="#555555", hover_color="#666666",
+                      font=ctk.CTkFont(size=12),
+                      command=self._comp_queue_clear_done).pack(side="right")
+
+        self.comp_queue_frame = ctk.CTkScrollableFrame(self.comp_queue_section, height=100)
+        self.comp_queue_frame.pack(fill="both", expand=True, pady=(4, 0))
+        self._comp_queue_empty_lbl = ctk.CTkLabel(
+            self.comp_queue_frame, text="No queued jobs. Use '+ Queue' to add compress jobs.",
+            text_color="gray", justify="center")
+        self._comp_queue_empty_lbl.pack(pady=20)
+
+        self._mode_changed()
+        self._comp_type_changed()
+
+    # ── Compress form helpers ─────────────────────────────────────────────
     def _comp_type_changed(self):
         is_batch = self.comp_type.get() == "batch"
         if is_batch:
             self.comp_single_frame.pack_forget()
             self.comp_batch_frame.pack(fill="x", after=self.comp_single_frame.master.winfo_children()[0])
             self.comp_mode_frame.pack_forget()
+            self.comp_add_btn.configure(state="disabled")
+            self.comp_queue_section.pack_forget()
         else:
             self.comp_batch_frame.pack_forget()
-            # Re-pack single frame and mode frame in order
             self.comp_single_frame.pack(fill="x", after=self.comp_single_frame.master.winfo_children()[0])
             self.comp_mode_frame.pack(fill="x", pady=(8, 4), padx=0,
                                       after=self.comp_single_frame)
+            self.comp_add_btn.configure(state="normal")
+            self.comp_queue_section.pack(fill="both", expand=True, pady=(4, 0))
 
     def _update_reduce_label(self, val):
         self.comp_reduce_label.configure(text=f"{int(val)} %")
@@ -348,21 +433,20 @@ class App(ctk.CTk):
     def _browse_comp_input(self):
         path = filedialog.askopenfilename(
             title="Select Video",
-            filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+            filetypes=[("Video files", " ".join(VIDEO_EXTS)), ("All files", "*.*")]
         )
         if path:
             self.comp_input.delete(0, "end")
             self.comp_input.insert(0, path)
-            p = Path(path)
-            out = p.with_stem(p.stem + "_compressed.mp4")
-            self.comp_output.delete(0, "end")
-            self.comp_output.insert(0, str(out))
+            if not self.comp_output.get().strip():
+                p = Path(path)
+                self.comp_output.delete(0, "end")
+                self.comp_output.insert(0, str(p.with_name(p.stem + "_compressed.mp4")))
 
     def _browse_comp_output(self):
         path = filedialog.asksaveasfilename(
-            title="Save Compressed Video",
-            defaultextension=".mp4",
-            filetypes=[("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
+            title="Save Compressed Video", defaultextension=".mp4",
+            filetypes=[("MP4", "*.mp4"), ("MKV", "*.mkv"), ("All files", "*.*")]
         )
         if path:
             self.comp_output.delete(0, "end")
@@ -376,17 +460,55 @@ class App(ctk.CTk):
 
     def _set_comp_busy(self, busy: bool):
         self._comp_busy = busy
-        state = "disabled" if busy else "normal"
-        cancel_state = "normal" if busy else "disabled"
-        self.comp_run_btn.configure(state=state)
-        self.comp_cancel_btn.configure(state=cancel_state)
+        self.comp_run_btn.configure(state="disabled" if busy else "normal")
+        self.comp_cancel_btn.configure(state="normal" if busy else "disabled")
+        self.comp_q_start_btn.configure(state="disabled" if busy else "normal")
 
     def _cancel_compress(self):
         if hasattr(self, "_comp_ctx"):
-            self._comp_ctx.cancel()("All files", "*.*")
+            self._comp_ctx.cancel()
 
+    # ── Read compress form into params ────────────────────────────────────
+    def _read_comp_form(self):
+        """Validate and return (params_dict, description) or (None, error_msg)."""
+        src = self.comp_input.get().strip()
+        dst = self.comp_output.get().strip()
+        if not src or not os.path.isfile(src):
+            return None, "Please select a valid input video file."
+        if not dst:
+            return None, "Please specify an output file path."
+        if os.path.abspath(src) == os.path.abspath(dst):
+            return None, "Output must be a different file from the input."
+
+        mode = self.comp_mode.get()
+        preset = self.comp_preset.get()
+        params = {"src": src, "dst": dst, "mode": mode, "preset": preset}
+
+        if mode == "reduce":
+            v = int(self.comp_reduce.get())
+            params["reduce_pct"] = v
+            desc = f"Compress -{v}%: {Path(src).name}"
+        elif mode == "target":
+            try:
+                v = float(self.comp_target.get())
+                if v <= 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                return None, "Enter a valid target size in GB (e.g. 2.0)."
+            params["target_gb"] = v
+            desc = f"Compress → {v:.1f} GB: {Path(src).name}"
+        else:
+            v = int(self.comp_crf.get())
+            params["crf"] = v
+            desc = f"Compress CRF {v}: {Path(src).name}"
+
+        return params, desc
+
+    # ── Run compress (immediate — adds to queue + auto-starts) ────────────
     def _run_compress(self):
-        if self._comp_busy:
+        if self._comp_busy and self.comp_type.get() == "single":
+            # Already running — just add to queue instead
+            self._comp_add_to_queue()
             return
 
         ffmpeg = get_ffmpeg()
@@ -397,135 +519,213 @@ class App(ctk.CTk):
         if self.comp_type.get() == "batch":
             self._run_batch_compress(ffmpeg)
         else:
-            self._run_single_compress(ffmpeg)
-
-    # ── Single-file compress ──────────────────────────────────────────────
-    def _run_single_compress(self, ffmpeg):
-        src = self.comp_input.get().strip()
-        dst = self.comp_output.get().strip()
-        if not src or not os.path.isfile(src):
-            messagebox.showerror("Error", "Please select a valid input video file.")
-            return
-        if not dst:
-            messagebox.showerror("Error", "Please specify an output file path.")
-            return
-        if os.path.abspath(src) == os.path.abspath(dst):
-            messagebox.showerror("Error", "Output must be a different file from the input.")
-            return
-
-        mode = self.comp_mode.get()
-        preset = self.comp_preset.get()
-        reduce_pct = None
-        target_gb = None
-        crf = None
-
-        if mode == "reduce":
-            reduce_pct = int(self.comp_reduce.get())
-        elif mode == "target":
-            try:
-                target_gb = float(self.comp_target.get())
-                if target_gb <= 0:
-                    raise ValueError
-            except (ValueError, TypeError):
-                messagebox.showerror("Error", "Enter a valid target size in GB (e.g. 2.0).")
+            # Add to queue and start
+            params, desc = self._read_comp_form()
+            if params is None:
+                messagebox.showerror("Error", desc)
                 return
-        else:
-            crf = int(self.comp_crf.get())
+            job = QueueJob(description=desc, params=params)
+            self._comp_queue_jobs.append(job)
+            self._comp_queue_refresh()
+            # Auto-clear output so next add gets a fresh name
+            self.comp_output.delete(0, "end")
+            self._comp_queue_start()
 
+    # ── Add to queue (without starting) ───────────────────────────────────
+    def _comp_add_to_queue(self):
+        if self.comp_type.get() == "batch":
+            return
+        params, desc = self._read_comp_form()
+        if params is None:
+            messagebox.showerror("Error", desc)
+            return
+        job = QueueJob(description=desc, params=params)
+        self._comp_queue_jobs.append(job)
+        self._comp_queue_refresh()
+        self._log(f"Queued: {desc}")
+        # Clear output for next job
+        self.comp_output.delete(0, "end")
+
+    # ── Queue: start processing ───────────────────────────────────────────
+    def _comp_queue_start(self):
+        if self._comp_busy:
+            return
+        pending = [j for j in self._comp_queue_jobs if j.status == "Pending"]
+        if not pending:
+            messagebox.showinfo("Queue", "No pending jobs to process.")
+            return
+        ffmpeg = get_ffmpeg()
+        if not ffmpeg:
+            messagebox.showerror("Error", "FFmpeg not found.")
+            return
         self._comp_ctx = TaskContext()
         self._set_comp_busy(True)
         self._log_clear()
-        self._log(f"Compressing: {src}")
+        self._log(f"Starting compress queue: {len(pending)} job(s)")
         self.comp_progress.set(0)
-        self.comp_status.configure(text="Starting…")
+        self.comp_status.configure(text="Starting queue…")
+        threading.Thread(target=self._comp_queue_worker, args=(ffmpeg,), daemon=True).start()
 
-        threading.Thread(
-            target=self._single_compress_worker,
-            args=(ffmpeg, src, dst, crf, target_gb, reduce_pct, preset),
-            daemon=True
-        ).start()
-
-    def _single_compress_worker(self, ffmpeg, src, dst, crf, target_gb, reduce_pct, preset):
+    def _comp_queue_worker(self, ffmpeg):
         ctx = self._comp_ctx
-        try:
-            src_path, dst_path = Path(src).resolve(), Path(dst).resolve()
-            duration = probe_duration(ffmpeg, str(src_path))
-            in_gb = src_path.stat().st_size / 1e9
+        pending = [j for j in self._comp_queue_jobs if j.status == "Pending"]
+        total = len(pending)
 
-            if has_encoder(ffmpeg, "libx265"):
-                codec, extra = "libx265", ["-tag:v", "hvc1"]
-                self._ui(lambda: self._log("Encoder: H.265 (libx265)"))
-            else:
-                codec, extra = "libx264", []
-                self._ui(lambda: self._log("Encoder: H.264 (libx264) — libx265 not available"))
+        for i, job in enumerate(pending, 1):
+            if ctx.cancelled:
+                job.status = "Cancelled"
+                self._ui(lambda: (self._log("Queue cancelled."), self._comp_queue_refresh()))
+                break
 
-            self._ui(lambda: self._log(f"Input: {in_gb:.2f} GB, duration {fmt_time(duration)}"))
+            job.status = "Running"
+            self._ui(lambda j=job, idx=i: (
+                self._log(f"\n──── [{idx}/{total}] {j.description} ────"),
+                self._comp_queue_refresh(),
+                self.comp_status.configure(text=f"Job {idx}/{total}: {j.description}"),
+            ))
 
-            common_out = [
-                "-map", "0:v:0", "-map", "0:a?",
-                "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k",
-                "-movflags", "+faststart",
-            ]
+            try:
+                success = self._comp_queue_run_job(ctx, ffmpeg, job)
+                if ctx.cancelled:
+                    job.status = "Cancelled"
+                elif success:
+                    job.status = "Done"
+                    job.result = "Success"
+                else:
+                    job.status = "Failed"
+                    job.result = "FFmpeg error"
+            except Exception as e:
+                job.status = "Failed"
+                job.result = str(e)
+                self._ui(lambda err=e: self._log(f"ERROR: {err}"))
 
-            if reduce_pct is not None:
-                target_gb = in_gb * (1 - reduce_pct / 100)
-                self._ui(lambda: self._log(f"Reducing by {reduce_pct}% → aiming for ~{target_gb:.2f} GB"))
+            self._ui(lambda j=job, idx=i: (
+                self._log(f"  → {j.status}" + (f" ({j.result})" if j.result else "")),
+                self._comp_queue_refresh(),
+                self.comp_progress.set(idx / total),
+            ))
 
-            if target_gb:
-                if not duration:
-                    self._ui(lambda: self._log("ERROR: Could not read duration; target-size mode needs it."))
-                    return
-                total_kbps = target_gb * 1e9 * 8 / duration / 1000
-                video_kbps = int((total_kbps - AUDIO_KBPS) * 0.96)
-                if video_kbps < 300:
-                    self._ui(lambda: self._log(f"ERROR: Target too small ({video_kbps} kbps). Pick a larger size."))
-                    return
-                self._ui(lambda: self._log(f"Target {target_gb:.2f} GB → video bitrate ~{video_kbps} kbps"))
+        if not ctx.cancelled:
+            done_n = sum(1 for j in pending if j.status == "Done")
+            fail_n = sum(1 for j in pending if j.status == "Failed")
+            self._ui(lambda: (
+                self._log(f"\n═══ Queue done: {done_n}/{total} succeeded, {fail_n} failed ═══"),
+                self.comp_progress.set(1.0),
+                self.comp_status.configure(text=f"Queue done — {done_n}/{total} succeeded"),
+                self._comp_queue_refresh(),
+            ))
+        self._ui(lambda: self._set_comp_busy(False))
 
-                with tempfile.TemporaryDirectory() as tmp:
-                    if codec == "libx265":
-                        p1 = ["-x265-params", "pass=1:stats=pass.log"]
-                        p2 = ["-x265-params", "pass=2:stats=pass.log"]
-                    else:
-                        p1 = ["-pass", "1", "-passlogfile", "pass"]
-                        p2 = ["-pass", "2", "-passlogfile", "pass"]
-                    base = ["-i", str(src_path), "-c:v", codec, "-b:v", f"{video_kbps}k", "-preset", preset]
-                    self._ui(lambda: self._log("Pass 1/2 …"))
-                    if not self._run_ffmpeg(ctx, ffmpeg, base + p1 + ["-an", "-f", "null", os.devnull],
-                                            duration, "Pass 1/2", cwd=tmp,
-                                            progress_bar=self.comp_progress,
-                                            status_label=self.comp_status):
-                        return
-                    self._ui(lambda: self._log("Pass 2/2 …"))
-                    if not self._run_ffmpeg(ctx, ffmpeg, base + p2 + extra + common_out + [str(dst_path)],
-                                            duration, "Pass 2/2", cwd=tmp,
-                                            progress_bar=self.comp_progress,
-                                            status_label=self.comp_status):
-                        return
-            else:
-                args = ["-i", str(src_path), "-c:v", codec, "-crf", str(crf),
-                        "-preset", preset] + extra + common_out + [str(dst_path)]
-                self._ui(lambda: self._log("Encoding…"))
-                if not self._run_ffmpeg(ctx, ffmpeg, args, duration, "Encoding",
+    def _comp_queue_run_job(self, ctx, ffmpeg, job):
+        """Run a single compress queue job. Returns True on success."""
+        p = job.params
+        src, dst = p["src"], p["dst"]
+        mode, preset = p["mode"], p.get("preset", "medium")
+        src_path, dst_path = Path(src).resolve(), Path(dst).resolve()
+        duration = probe_duration(ffmpeg, str(src_path))
+        in_gb = src_path.stat().st_size / 1e9
+
+        if has_encoder(ffmpeg, "libx265"):
+            codec, extra = "libx265", ["-tag:v", "hvc1"]
+        else:
+            codec, extra = "libx264", []
+
+        self._ui(lambda: self._log(f"  Input: {in_gb:.2f} GB, {fmt_time(duration)}"))
+
+        common_out = ["-map", "0:v:0", "-map", "0:a?",
+                      "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-movflags", "+faststart"]
+
+        crf = p.get("crf")
+        reduce_pct = p.get("reduce_pct")
+        target_gb = p.get("target_gb")
+
+        if reduce_pct is not None:
+            target_gb = in_gb * (1 - reduce_pct / 100)
+
+        if target_gb:
+            if not duration:
+                self._ui(lambda: self._log("  ERROR: Could not read duration."))
+                return False
+            total_kbps = target_gb * 1e9 * 8 / duration / 1000
+            video_kbps = int((total_kbps - AUDIO_KBPS) * 0.96)
+            if video_kbps < 300:
+                self._ui(lambda: self._log(f"  ERROR: Target too small ({video_kbps} kbps)."))
+                return False
+            with tempfile.TemporaryDirectory() as tmp:
+                if codec == "libx265":
+                    p1 = ["-x265-params", "pass=1:stats=pass.log"]
+                    p2 = ["-x265-params", "pass=2:stats=pass.log"]
+                else:
+                    p1 = ["-pass", "1", "-passlogfile", "pass"]
+                    p2 = ["-pass", "2", "-passlogfile", "pass"]
+                base = ["-i", str(src_path), "-c:v", codec, "-b:v", f"{video_kbps}k", "-preset", preset]
+                if not self._run_ffmpeg(ctx, ffmpeg, base + p1 + ["-an", "-f", "null", os.devnull],
+                                        duration, "Pass 1/2", cwd=tmp,
                                         progress_bar=self.comp_progress,
                                         status_label=self.comp_status):
-                    return
+                    return False
+                if not self._run_ffmpeg(ctx, ffmpeg, base + p2 + extra + common_out + [str(dst_path)],
+                                        duration, "Pass 2/2", cwd=tmp,
+                                        progress_bar=self.comp_progress,
+                                        status_label=self.comp_status):
+                    return False
+        else:
+            args = ["-i", str(src_path), "-c:v", codec, "-crf", str(crf),
+                    "-preset", preset] + extra + common_out + [str(dst_path)]
+            if not self._run_ffmpeg(ctx, ffmpeg, args, duration, "Encoding",
+                                    progress_bar=self.comp_progress,
+                                    status_label=self.comp_status):
+                return False
 
-            if ctx.cancelled:
-                return
+        if ctx.cancelled:
+            return False
+        out_gb = dst_path.stat().st_size / 1e9
+        pct_smaller = (1 - out_gb / in_gb) * 100 if in_gb > 0 else 0
+        self._ui(lambda: self._log(f"  ✓ {in_gb:.2f} GB → {out_gb:.2f} GB ({pct_smaller:.0f}% smaller)"))
+        return True
 
-            out_gb = dst_path.stat().st_size / 1e9
-            pct_smaller = (1 - out_gb / in_gb) * 100 if in_gb > 0 else 0
-            self._ui(lambda: (
-                self._log(f"\n✓ Done: {dst_path}"),
-                self._log(f"  {in_gb:.2f} GB → {out_gb:.2f} GB ({pct_smaller:.0f}% smaller)"),
-                self.comp_status.configure(text=f"Complete — {pct_smaller:.0f}% smaller"),
-                self.comp_progress.set(1.0),
-            ))
-        except Exception as e:
-            self._ui(lambda: self._log(f"ERROR: {e}"))
-        finally:
-            self._ui(lambda: self._set_comp_busy(False))
+    # ── Queue: UI refresh ─────────────────────────────────────────────────
+    def _comp_queue_refresh(self):
+        for w in self.comp_queue_frame.winfo_children():
+            w.destroy()
+
+        if not self._comp_queue_jobs:
+            ctk.CTkLabel(self.comp_queue_frame,
+                         text="No queued jobs. Use '+ Queue' to add compress jobs.",
+                         text_color="gray", justify="center").pack(pady=20)
+            return
+
+        colors = {"Pending": "gray", "Running": "#3498db",
+                  "Done": "#27ae60", "Failed": "#e74c3c", "Cancelled": "#f39c12"}
+
+        for i, job in enumerate(self._comp_queue_jobs):
+            row = ctk.CTkFrame(self.comp_queue_frame)
+            row.pack(fill="x", pady=1)
+            ctk.CTkLabel(row, text=f"#{i+1}", width=30,
+                         font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=(6, 4))
+            ctk.CTkLabel(row, text=job.description, anchor="w",
+                         font=ctk.CTkFont(size=11)).pack(side="left", fill="x", expand=True, padx=4)
+            status_text = job.status
+            if job.status == "Done" and job.result:
+                status_text = "✓ Done"
+            ctk.CTkLabel(row, text=status_text, width=75,
+                         text_color=colors.get(job.status, "gray"),
+                         font=ctk.CTkFont(size=11, weight="bold")).pack(side="right", padx=(4, 6))
+            if job.status == "Pending":
+                jid = job.id
+                ctk.CTkButton(row, text="✕", width=26, height=22,
+                              fg_color="#555555", hover_color="#c0392b",
+                              font=ctk.CTkFont(size=11),
+                              command=lambda j=jid: self._comp_queue_remove(j)
+                              ).pack(side="right", padx=2)
+
+    def _comp_queue_remove(self, job_id):
+        self._comp_queue_jobs = [j for j in self._comp_queue_jobs if j.id != job_id]
+        self._comp_queue_refresh()
+
+    def _comp_queue_clear_done(self):
+        self._comp_queue_jobs = [j for j in self._comp_queue_jobs if j.status in ("Pending", "Running")]
+        self._comp_queue_refresh()
 
     # ── Batch compress (wraps batch.py logic) ─────────────────────────────
     def _run_batch_compress(self, ffmpeg):
@@ -533,7 +733,6 @@ class App(ctk.CTk):
         if not folder or not os.path.isdir(folder):
             messagebox.showerror("Error", "Please select a valid folder.")
             return
-
         src_dir = Path(folder)
         files = sorted(src_dir.glob("*.mp4"))
         if not files:
@@ -546,21 +745,14 @@ class App(ctk.CTk):
         self._log(f"Batch compress: {folder}  ({len(files)} files)")
         self.comp_progress.set(0)
         self.comp_status.configure(text="Starting batch…")
-
-        threading.Thread(
-            target=self._batch_compress_worker,
-            args=(ffmpeg, src_dir, files),
-            daemon=True
-        ).start()
+        threading.Thread(target=self._batch_compress_worker,
+                         args=(ffmpeg, src_dir, files), daemon=True).start()
 
     def _batch_compress_worker(self, ffmpeg, src_dir, files):
-        """Replicates batch.py: hevc_nvenc CQ 30, output to out/ subfolder,
-        skip existing, atomic rename, log failures."""
         ctx = self._comp_ctx
         dst_dir = src_dir / "out"
         dst_dir.mkdir(exist_ok=True)
 
-        # Pick encoder: prefer NVENC GPU, fall back to libx265/libx264
         if has_encoder(ffmpeg, "hevc_nvenc"):
             enc_args = ["-c:v", "hevc_nvenc", "-cq", "30", "-preset", "p6", "-tune", "hq"]
             self._ui(lambda: self._log("Encoder: NVENC GPU (hevc_nvenc)"))
@@ -569,7 +761,7 @@ class App(ctk.CTk):
             self._ui(lambda: self._log("Encoder: H.265 CPU (libx265) — NVENC not available"))
         else:
             enc_args = ["-c:v", "libx264", "-crf", "23", "-preset", "medium"]
-            self._ui(lambda: self._log("Encoder: H.264 CPU (libx264) — NVENC and libx265 not available"))
+            self._ui(lambda: self._log("Encoder: H.264 CPU (libx264)"))
 
         total = len(files)
         done_count = 0
@@ -594,16 +786,12 @@ class App(ctk.CTk):
             dur = probe_duration(ffmpeg, str(f))
             in_gb = f.stat().st_size / 1e9
             self._ui(lambda name=f.name, ig=in_gb, idx=i: self._log(
-                f"\n[{idx}/{total}] {name}  ({ig:.2f} GB)"
-            ))
+                f"\n[{idx}/{total}] {name}  ({ig:.2f} GB)"))
 
             args = ["-i", str(f)] + enc_args + [
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart", str(tmp)
-            ]
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp)]
 
-            success = self._run_ffmpeg(ctx, ffmpeg, args, dur,
-                                       f"[{i}/{total}]",
+            success = self._run_ffmpeg(ctx, ffmpeg, args, dur, f"[{i}/{total}]",
                                        progress_bar=self.comp_progress,
                                        status_label=self.comp_status)
             if ctx.cancelled:
@@ -616,8 +804,7 @@ class App(ctk.CTk):
                     done_count += 1
                     out_gb = out.stat().st_size / 1e9
                     self._ui(lambda name=f.name, ig=in_gb, og=out_gb: self._log(
-                        f"  ✓ {name}: {ig:.2f} GB → {og:.2f} GB"
-                    ))
+                        f"  ✓ {name}: {ig:.2f} GB → {og:.2f} GB"))
                 except Exception as e:
                     failed.append(f.name)
                     self._ui(lambda name=f.name, err=e: self._log(f"  ✗ Rename failed: {name} — {err}"))
@@ -628,35 +815,33 @@ class App(ctk.CTk):
 
             self._ui(lambda dc=done_count: (
                 self.comp_progress.set(dc / total),
-                self.comp_status.configure(text=f"Batch: {dc}/{total} complete, {len(failed)} failed"),
+                self.comp_status.configure(text=f"Batch: {dc}/{total}, {len(failed)} failed"),
             ))
 
-        # Write failed.txt if there were failures (same as batch.py)
         if failed:
             failed_path = dst_dir / "failed.txt"
-            with open(failed_path, "a") as log:
+            with open(failed_path, "a") as log_f:
                 for name in failed:
-                    log.write(name + "\n")
+                    log_f.write(name + "\n")
             self._ui(lambda: self._log(f"\n{len(failed)} failures logged to {failed_path}"))
 
         if not ctx.cancelled:
             self._ui(lambda: (
-                self._log(f"\n═══ Batch complete: {done_count}/{total} succeeded, {len(failed)} failed ═══"),
+                self._log(f"\n═══ Batch complete: {done_count}/{total} succeeded ═══"),
                 self.comp_progress.set(1.0),
-                self.comp_status.configure(text=f"Batch done — {done_count}/{total} complete"),
+                self.comp_status.configure(text=f"Batch done — {done_count}/{total}"),
             ))
-
         self._ui(lambda: self._set_comp_busy(False))
 
     # ══════════════════════════════════════════════════════════════════════
-    #  MERGE TAB
+    #  MERGE TAB  (parallel tasks with per-task pause/cancel)
     # ══════════════════════════════════════════════════════════════════════
     def _build_merge_tab(self):
         tab = self.tabs.add("  Merge Audio + Video  ")
 
         # ── Video input ───────────────────────────────────────────────────
         row = ctk.CTkFrame(tab, fg_color="transparent")
-        row.pack(fill="x", pady=(14, 4))
+        row.pack(fill="x", pady=(10, 4))
         ctk.CTkLabel(row, text="Video File:", width=100, anchor="w").pack(side="left")
         self.merge_video = ctk.CTkEntry(row, placeholder_text="Select video file…")
         self.merge_video.pack(side="left", fill="x", expand=True, padx=(4, 4))
@@ -676,64 +861,59 @@ class App(ctk.CTk):
         row = ctk.CTkFrame(tab, fg_color="transparent")
         row.pack(fill="x", pady=4)
         ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
-        self.merge_output = ctk.CTkEntry(row, placeholder_text="Save merged file as…")
+        self.merge_output = ctk.CTkEntry(row, placeholder_text="Auto-filled from video (or Browse)…")
         self.merge_output.pack(side="left", fill="x", expand=True, padx=(4, 4))
         ctk.CTkButton(row, text="Browse", width=80,
                       command=self._browse_merge_output).pack(side="right")
 
         # ── Options ───────────────────────────────────────────────────────
         opts = ctk.CTkFrame(tab)
-        opts.pack(fill="x", pady=(14, 4))
+        opts.pack(fill="x", pady=(10, 4))
         ctk.CTkLabel(opts, text="Options", font=ctk.CTkFont(size=13, weight="bold")
                      ).pack(anchor="w", padx=10, pady=(8, 4))
-
         opts_inner = ctk.CTkFrame(opts, fg_color="transparent")
         opts_inner.pack(fill="x", padx=10, pady=(0, 10))
-
         self.merge_shortest = ctk.CTkCheckBox(opts_inner, text="Cut to shortest stream (--shortest)")
         self.merge_shortest.pack(side="left")
-
         ctk.CTkLabel(opts_inner, text="Audio bitrate:", anchor="w").pack(side="left", padx=(30, 4))
         self.merge_bitrate = ctk.CTkComboBox(opts_inner, values=["128k", "192k", "256k", "320k"],
                                              width=90, state="readonly")
         self.merge_bitrate.set("192k")
         self.merge_bitrate.pack(side="left")
 
-        # ── Progress ──────────────────────────────────────────────────────
-        self.merge_progress = ctk.CTkProgressBar(tab)
-        self.merge_progress.pack(fill="x", pady=(12, 2))
-        self.merge_progress.set(0)
-        self.merge_status = ctk.CTkLabel(tab, text="", text_color="gray")
-        self.merge_status.pack(anchor="w")
-
-        # ── Buttons ───────────────────────────────────────────────────────
+        # ── Button row ────────────────────────────────────────────────────
         btn_row = ctk.CTkFrame(tab, fg_color="transparent")
-        btn_row.pack(fill="x", pady=(8, 8))
-        self.merge_run_btn = ctk.CTkButton(btn_row, text="▶  Merge", width=160,
-                                           height=38, font=ctk.CTkFont(size=14, weight="bold"),
-                                           command=self._run_merge)
-        self.merge_run_btn.pack(side="left")
-        self.merge_cancel_btn = ctk.CTkButton(btn_row, text="Cancel", width=100, height=38,
-                                              fg_color="#c0392b", hover_color="#e74c3c",
-                                              command=self._cancel_merge, state="disabled")
-        self.merge_cancel_btn.pack(side="left", padx=8)
+        btn_row.pack(fill="x", pady=(4, 4))
+        ctk.CTkButton(btn_row, text="▶  Merge", width=160, height=38,
+                      font=ctk.CTkFont(size=14, weight="bold"),
+                      command=self._merge_start).pack(side="left")
+        ctk.CTkButton(btn_row, text="Clear Done", width=100, height=38,
+                      fg_color="#555555", hover_color="#666666",
+                      command=self._merge_clear_done).pack(side="right")
+
+        # ── Tasks header ──────────────────────────────────────────────────
+        t_header = ctk.CTkFrame(tab, fg_color="transparent")
+        t_header.pack(fill="x", pady=(4, 2))
+        ctk.CTkLabel(t_header, text="Tasks",
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        self._merge_count_lbl = ctk.CTkLabel(t_header, text="", text_color="gray",
+                                              font=ctk.CTkFont(size=11))
+        self._merge_count_lbl.pack(side="left", padx=8)
+
+        # ── Task list (scrollable) ────────────────────────────────────────
+        self.merge_task_frame = ctk.CTkScrollableFrame(tab, height=200)
+        self.merge_task_frame.pack(fill="both", expand=True, pady=(2, 0))
+        self._merge_empty_lbl = ctk.CTkLabel(
+            self.merge_task_frame,
+            text="No tasks. Click '▶ Merge' to start a merge.\nMultiple merges run simultaneously.",
+            text_color="gray", justify="center")
+        self._merge_empty_lbl.pack(pady=30)
 
     # ── Merge tab helpers ─────────────────────────────────────────────────
-    def _set_merge_busy(self, busy: bool):
-        self._merge_busy = busy
-        state = "disabled" if busy else "normal"
-        cancel_state = "normal" if busy else "disabled"
-        self.merge_run_btn.configure(state=state)
-        self.merge_cancel_btn.configure(state=cancel_state)
-
-    def _cancel_merge(self):
-        if hasattr(self, "_merge_ctx"):
-            self._merge_ctx.cancel()
-
     def _browse_merge_video(self):
         path = filedialog.askopenfilename(
             title="Select Video",
-            filetypes=[ ("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+            filetypes=[("Video files", " ".join(VIDEO_EXTS)), ("All files", "*.*")]
         )
         if path:
             self.merge_video.delete(0, "end")
@@ -743,7 +923,7 @@ class App(ctk.CTk):
     def _browse_merge_audio(self):
         path = filedialog.askopenfilename(
             title="Select Audio",
-            filetypes=[("All files", "*.*"), ("Audio files", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a *.wma")]
+            filetypes=[("Audio files", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a *.wma"), ("All files", "*.*")]
         )
         if path:
             self.merge_audio.delete(0, "end")
@@ -752,9 +932,8 @@ class App(ctk.CTk):
 
     def _browse_merge_output(self):
         path = filedialog.asksaveasfilename(
-            title="Save Merged File",
-            defaultextension=".mp4",
-            filetypes=[("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
+            title="Save Merged File", defaultextension=".mp4",
+            filetypes=[("MP4", "*.mp4"), ("MKV", "*.mkv"), ("All files", "*.*")]
         )
         if path:
             self.merge_output.delete(0, "end")
@@ -764,13 +943,11 @@ class App(ctk.CTk):
         video = self.merge_video.get().strip()
         if video and os.path.isfile(video):
             p = Path(video)
-            out = p.with_stem(p.stem + "_merged.mp4")
             self.merge_output.delete(0, "end")
-            self.merge_output.insert(0, str(out))
+            self.merge_output.insert(0, str(p.with_name(p.stem + "_merged.mp4")))
 
-    def _run_merge(self):
-        if self._merge_busy:
-            return
+    # ── Merge: start a new parallel task ──────────────────────────────────
+    def _merge_start(self):
         video = self.merge_video.get().strip()
         audio = self.merge_audio.get().strip()
         output = self.merge_output.get().strip()
@@ -787,588 +964,205 @@ class App(ctk.CTk):
 
         ffmpeg = get_ffmpeg()
         if not ffmpeg:
-            messagebox.showerror("Error", "FFmpeg not found.\nInstall it or run: pip install imageio-ffmpeg")
+            messagebox.showerror("Error", "FFmpeg not found.")
             return
 
         shortest = bool(self.merge_shortest.get())
         bitrate = self.merge_bitrate.get()
 
-        self._merge_ctx = TaskContext()
-        self._set_merge_busy(True)
-        self._log_clear()
-        self._log(f"Merging: {video} + {audio}")
-        self.merge_progress.set(0)
-        self.merge_status.configure(text="Starting…")
+        # Create task context and UI row
+        ctx = TaskContext()
+        task_id = uuid.uuid4().hex[:8]
+        desc = f"{Path(video).name} + {Path(audio).name}"
 
+        # Build the task card UI
+        card = ctk.CTkFrame(self.merge_task_frame)
+        card.pack(fill="x", pady=3, padx=2)
+
+        # Top row: index, description, status, buttons
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=8, pady=(6, 2))
+
+        idx = len(self._merge_tasks) + 1
+        ctk.CTkLabel(top, text=f"#{idx}", width=30,
+                     font=ctk.CTkFont(size=12, weight="bold")).pack(side="left")
+        ctk.CTkLabel(top, text=desc, anchor="w",
+                     font=ctk.CTkFont(size=12)).pack(side="left", fill="x", expand=True, padx=6)
+
+        status_lbl = ctk.CTkLabel(top, text="Running", width=70, text_color="#3498db",
+                                   font=ctk.CTkFont(size=11, weight="bold"))
+        status_lbl.pack(side="right", padx=(4, 0))
+
+        cancel_btn = ctk.CTkButton(top, text="✕", width=28, height=24,
+                                    fg_color="#c0392b", hover_color="#e74c3c",
+                                    font=ctk.CTkFont(size=11))
+        cancel_btn.pack(side="right", padx=2)
+
+        pause_btn = ctk.CTkButton(top, text="⏸", width=28, height=24,
+                                   fg_color="#555555", hover_color="#666666",
+                                   font=ctk.CTkFont(size=11))
+        pause_btn.pack(side="right", padx=2)
+
+        # Bottom row: progress bar + status text
+        bot = ctk.CTkFrame(card, fg_color="transparent")
+        bot.pack(fill="x", padx=8, pady=(0, 6))
+
+        pbar = ctk.CTkProgressBar(bot, height=12)
+        pbar.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        pbar.set(0)
+
+        pbar_lbl = ctk.CTkLabel(bot, text="0%  Starting…", text_color="gray",
+                                 font=ctk.CTkFont(size=11), width=200, anchor="w")
+        pbar_lbl.pack(side="left")
+
+        # Remove the empty label if present
+        if self._merge_empty_lbl.winfo_exists():
+            self._merge_empty_lbl.destroy()
+
+        task = {
+            "id": task_id, "ctx": ctx, "description": desc, "status": "Running",
+            "card": card, "pbar": pbar, "pbar_lbl": pbar_lbl,
+            "status_lbl": status_lbl, "pause_btn": pause_btn, "cancel_btn": cancel_btn,
+        }
+        self._merge_tasks.append(task)
+
+        # Wire up pause/cancel buttons
+        pause_btn.configure(command=lambda t=task: self._merge_toggle_pause(t))
+        cancel_btn.configure(command=lambda t=task: self._merge_cancel_task(t))
+
+        # Update count
+        self._merge_update_count()
+
+        # Log
+        self._log(f"Merge started: {desc}")
+
+        # Clear output for next task
+        self.merge_output.delete(0, "end")
+
+        # Start worker thread
         threading.Thread(
             target=self._merge_worker,
-            args=(ffmpeg, video, audio, output, shortest, bitrate),
+            args=(ffmpeg, video, audio, output, shortest, bitrate, task),
             daemon=True
         ).start()
 
-    def _merge_worker(self, ffmpeg, video, audio, output, shortest, bitrate):
-        ctx = self._merge_ctx
+    def _merge_worker(self, ffmpeg, video, audio, output, shortest, bitrate, task):
+        ctx = task["ctx"]
         try:
             duration = probe_duration(ffmpeg, video)
-            self._ui(lambda: self._log(f"Duration: {fmt_time(duration)}"))
 
-            args = [
-                "-i", video,
-                "-i", audio,
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "aac",
-                "-b:a", bitrate,
-            ]
+            args = ["-i", video, "-i", audio,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", bitrate]
             if shortest:
                 args.append("-shortest")
             args.append(output)
 
-            self._ui(lambda: self._log("Merging…"))
-            if not self._run_ffmpeg(ctx, ffmpeg, args, duration, "Merging",
-                                    progress_bar=self.merge_progress,
-                                    status_label=self.merge_status):
-                return
+            success = self._run_ffmpeg(ctx, ffmpeg, args, duration, "Merging",
+                                       progress_bar=task["pbar"],
+                                       status_label=task["pbar_lbl"])
 
             if ctx.cancelled:
-                return
-
-            out_size = file_size_str(output)
-            self._ui(lambda: (
-                self._log(f"\n✓ Done: {output}  ({out_size})"),
-                self.merge_status.configure(text=f"Complete — {out_size}"),
-                self.merge_progress.set(1.0),
-            ))
-        except Exception as e:
-            self._ui(lambda: self._log(f"ERROR: {e}"))
-        finally:
-            self._ui(lambda: self._set_merge_busy(False))
-
-    # ══════════════════════════════════════════════════════════════════════
-    #  TASK QUEUE TAB
-    # ══════════════════════════════════════════════════════════════════════
-    def _build_queue_tab(self):
-        tab = self.tabs.add("  Task Queue  ")
-
-        # ── Add-job buttons ───────────────────────────────────────────────
-        add_row = ctk.CTkFrame(tab, fg_color="transparent")
-        add_row.pack(fill="x", pady=(8, 4))
-        ctk.CTkButton(add_row, text="+ Add Compress Job", width=180,
-                      command=self._queue_add_compress).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(add_row, text="+ Add Merge Job", width=180,
-                      command=self._queue_add_merge).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(add_row, text="Clear Done", width=110,
-                      fg_color="#555555", hover_color="#666666",
-                      command=self._queue_clear_done).pack(side="right")
-
-        # ── Job list (scrollable) ─────────────────────────────────────────
-        self.queue_list_frame = ctk.CTkScrollableFrame(tab, height=240)
-        self.queue_list_frame.pack(fill="both", expand=True, pady=4)
-        self._queue_widgets: dict[str, dict] = {}
-
-        # ── Progress bar ──────────────────────────────────────────────────
-        self.queue_progress = ctk.CTkProgressBar(tab)
-        self.queue_progress.pack(fill="x", pady=(6, 2))
-        self.queue_progress.set(0)
-        self.queue_status = ctk.CTkLabel(tab, text="", text_color="gray")
-        self.queue_status.pack(anchor="w")
-
-        # ── Control buttons ───────────────────────────────────────────────
-        ctrl_row = ctk.CTkFrame(tab, fg_color="transparent")
-        ctrl_row.pack(fill="x", pady=(4, 6))
-        self.queue_run_btn = ctk.CTkButton(ctrl_row, text="▶  Start Queue", width=160,
-                                            height=38, font=ctk.CTkFont(size=14, weight="bold"),
-                                            command=self._queue_start)
-        self.queue_run_btn.pack(side="left")
-        self.queue_cancel_btn = ctk.CTkButton(ctrl_row, text="Cancel", width=100, height=38,
-                                               fg_color="#c0392b", hover_color="#e74c3c",
-                                               command=self._queue_cancel, state="disabled")
-        self.queue_cancel_btn.pack(side="left", padx=8)
-
-        # Show empty-state text
-        self._queue_empty_label = ctk.CTkLabel(
-            self.queue_list_frame,
-            text="No jobs queued.\nClick '+ Add Compress Job' or '+ Add Merge Job' to get started.",
-            text_color="gray", font=ctk.CTkFont(size=13), justify="center"
-        )
-        self._queue_empty_label.pack(pady=40)
-
-    # ── Queue: add compress job dialog ────────────────────────────────────
-    def _queue_add_compress(self):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title("Add Compress Job")
-        dlg.geometry("620x380")
-        dlg.transient(self)
-        dlg.grab_set()
-        dlg.resizable(False, False)
-
-        # Input file
-        row = ctk.CTkFrame(dlg, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=(16, 4))
-        ctk.CTkLabel(row, text="Input Video:", width=100, anchor="w").pack(side="left")
-        inp = ctk.CTkEntry(row, placeholder_text="Select video file…")
-        inp.pack(side="left", fill="x", expand=True, padx=(4, 4))
-
-        def _browse_comp_inp():
-            path = filedialog.askopenfilename(
-                title="Select Video",
-                filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
-            )
-            if path:
-                inp.delete(0, "end")
-                inp.insert(0, path)
-                # Auto-fill output if it's empty
-                if not out.get().strip():
-                    p = Path(path)
-                    out.delete(0, "end")
-                    out.insert(0, str(p.with_name(p.stem + "_compressed.mp4")))
-
-        ctk.CTkButton(row, text="Browse", width=70, command=_browse_comp_inp).pack(side="right")
-
-        # Output file
-        row = ctk.CTkFrame(dlg, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
-        out = ctk.CTkEntry(row, placeholder_text="Auto-filled from input (or Browse)…")
-        out.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_save(
-            out, "Save As", ".mp4", [("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
-        )).pack(side="right")
-
-        # Mode
-        mode_frame = ctk.CTkFrame(dlg)
-        mode_frame.pack(fill="x", padx=16, pady=(10, 4))
-        ctk.CTkLabel(mode_frame, text="Mode",
-                     font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=10, pady=(8, 4))
-        mode_inner = ctk.CTkFrame(mode_frame, fg_color="transparent")
-        mode_inner.pack(fill="x", padx=10, pady=(0, 8))
-
-        mode_var = ctk.StringVar(value="crf")
-        ctk.CTkRadioButton(mode_inner, text="CRF", variable=mode_var, value="crf").pack(side="left", padx=(0, 12))
-        ctk.CTkRadioButton(mode_inner, text="Reduce %", variable=mode_var, value="reduce").pack(side="left", padx=(0, 12))
-        ctk.CTkRadioButton(mode_inner, text="Target GB", variable=mode_var, value="target").pack(side="left")
-
-        val_row = ctk.CTkFrame(mode_frame, fg_color="transparent")
-        val_row.pack(fill="x", padx=10, pady=(0, 8))
-        ctk.CTkLabel(val_row, text="Value:", width=60, anchor="w").pack(side="left")
-        val_entry = ctk.CTkEntry(val_row, placeholder_text="CRF 26 / 85% / 2.0 GB", width=180)
-        val_entry.insert(0, "26")
-        val_entry.pack(side="left", padx=4)
-
-        # Preset
-        ctk.CTkLabel(val_row, text="Preset:", anchor="w").pack(side="left", padx=(16, 4))
-        preset_cb = ctk.CTkComboBox(val_row, values=PRESETS, width=120, state="readonly")
-        preset_cb.set("medium")
-        preset_cb.pack(side="left")
-
-        def _add():
-            src = inp.get().strip()
-            dst = out.get().strip()
-            if not src or not os.path.isfile(src):
-                messagebox.showerror("Error", "Select a valid input video.", parent=dlg)
-                return
-            if not dst:
-                messagebox.showerror("Error", "Specify an output path.", parent=dlg)
-                return
-            mode = mode_var.get()
-            raw = val_entry.get().strip()
-            try:
-                v = float(raw)
-            except ValueError:
-                messagebox.showerror("Error", "Enter a valid number for the mode value.", parent=dlg)
-                return
-
-            params = {"src": src, "dst": dst, "mode": mode, "preset": preset_cb.get()}
-            if mode == "crf":
-                params["crf"] = int(v)
-                desc = f"Compress CRF {int(v)}: {Path(src).name}"
-            elif mode == "reduce":
-                params["reduce_pct"] = int(v)
-                desc = f"Compress -{int(v)}%: {Path(src).name}"
-            else:
-                params["target_gb"] = v
-                desc = f"Compress → {v:.1f} GB: {Path(src).name}"
-
-            job = QueueJob(job_type="compress", description=desc, params=params)
-            self._queue_jobs.append(job)
-            self._queue_refresh_list()
-            dlg.destroy()
-
-        ctk.CTkButton(dlg, text="Add to Queue", width=160, height=36,
-                      font=ctk.CTkFont(size=13, weight="bold"), command=_add
-                      ).pack(pady=(12, 12))
-
-    # ── Queue: add merge job dialog ───────────────────────────────────────
-    def _queue_add_merge(self):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title("Add Merge Job")
-        dlg.geometry("620x300")
-        dlg.transient(self)
-        dlg.grab_set()
-        dlg.resizable(False, False)
-
-        # Video
-        row = ctk.CTkFrame(dlg, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=(16, 4))
-        ctk.CTkLabel(row, text="Video File:", width=100, anchor="w").pack(side="left")
-        vid = ctk.CTkEntry(row, placeholder_text="Select video…")
-        vid.pack(side="left", fill="x", expand=True, padx=(4, 4))
-
-        def _browse_merge_vid():
-            path = filedialog.askopenfilename(
-                title="Select Video",
-                filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
-            )
-            if path:
-                vid.delete(0, "end")
-                vid.insert(0, path)
-                # Auto-fill output if it's empty
-                if not out.get().strip():
-                    p = Path(path)
-                    out.delete(0, "end")
-                    out.insert(0, str(p.with_name(p.stem + "_merged.mp4")))
-
-        ctk.CTkButton(row, text="Browse", width=70, command=_browse_merge_vid).pack(side="right")
-
-        # Audio
-        row = ctk.CTkFrame(dlg, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(row, text="Audio File:", width=100, anchor="w").pack(side="left")
-        aud = ctk.CTkEntry(row, placeholder_text="Select audio…")
-        aud.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_file(
-            aud, "Select Audio", [("All files", "*.*"), ("Audio", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a")]
-        )).pack(side="right")
-
-        # Output
-        row = ctk.CTkFrame(dlg, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=4)
-        ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
-        out = ctk.CTkEntry(row, placeholder_text="Auto-filled from video (or Browse)…")
-        out.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_save(
-            out, "Save As", ".mp4", [("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
-        )).pack(side="right")
-
-        # Options
-        opts_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        opts_row.pack(fill="x", padx=16, pady=(10, 4))
-        shortest_cb = ctk.CTkCheckBox(opts_row, text="Cut to shortest (--shortest)")
-        shortest_cb.pack(side="left")
-        ctk.CTkLabel(opts_row, text="Bitrate:").pack(side="left", padx=(20, 4))
-        br_cb = ctk.CTkComboBox(opts_row, values=["128k", "192k", "256k", "320k"], width=90, state="readonly")
-        br_cb.set("192k")
-        br_cb.pack(side="left")
-
-        def _add():
-            v = vid.get().strip()
-            a = aud.get().strip()
-            o = out.get().strip()
-            if not v or not os.path.isfile(v):
-                messagebox.showerror("Error", "Select a valid video file.", parent=dlg)
-                return
-            if not a or not os.path.isfile(a):
-                messagebox.showerror("Error", "Select a valid audio file.", parent=dlg)
-                return
-            if not o:
-                messagebox.showerror("Error", "Specify an output path.", parent=dlg)
-                return
-            params = {
-                "video": v, "audio": a, "output": o,
-                "shortest": bool(shortest_cb.get()),
-                "bitrate": br_cb.get(),
-            }
-            desc = f"Merge: {Path(v).name} + {Path(a).name}"
-            job = QueueJob(job_type="merge", description=desc, params=params)
-            self._queue_jobs.append(job)
-            self._queue_refresh_list()
-            dlg.destroy()
-
-        ctk.CTkButton(dlg, text="Add to Queue", width=160, height=36,
-                      font=ctk.CTkFont(size=13, weight="bold"), command=_add
-                      ).pack(pady=(12, 12))
-
-    # ── Queue: dialog helpers ─────────────────────────────────────────────
-    def _dlg_browse_file(self, entry, title, filetypes):
-        path = filedialog.askopenfilename(title=title, filetypes=filetypes)
-        if path:
-            entry.delete(0, "end")
-            entry.insert(0, path)
-
-    def _dlg_browse_save(self, entry, title, ext, filetypes):
-        path = filedialog.asksaveasfilename(title=title, defaultextension=ext, filetypes=filetypes)
-        if path:
-            entry.delete(0, "end")
-            entry.insert(0, path)
-
-    # ── Queue: refresh the visual list ────────────────────────────────────
-    def _queue_refresh_list(self):
-        for w in self.queue_list_frame.winfo_children():
-            w.destroy()
-        self._queue_widgets.clear()
-
-        if not self._queue_jobs:
-            self._queue_empty_label = ctk.CTkLabel(
-                self.queue_list_frame,
-                text="No jobs queued.\nClick '+ Add Compress Job' or '+ Add Merge Job' to get started.",
-                text_color="gray", font=ctk.CTkFont(size=13), justify="center"
-            )
-            self._queue_empty_label.pack(pady=40)
-            return
-
-        status_colors = {
-            "Pending": "gray",
-            "Running": "#3498db",
-            "Done": "#27ae60",
-            "Failed": "#e74c3c",
-            "Cancelled": "#f39c12",
-        }
-
-        for i, job in enumerate(self._queue_jobs):
-            row = ctk.CTkFrame(self.queue_list_frame)
-            row.pack(fill="x", pady=2)
-
-            ctk.CTkLabel(row, text=f"#{i+1}", width=35,
-                         font=ctk.CTkFont(size=12, weight="bold")).pack(side="left", padx=(8, 4))
-
-            ctk.CTkLabel(row, text=job.job_type.upper(), width=80,
-                         font=ctk.CTkFont(size=11),
-                         fg_color="#2980b9" if job.job_type == "compress" else "#8e44ad",
-                         corner_radius=4, text_color="white").pack(side="left", padx=4)
-
-            ctk.CTkLabel(row, text=job.description, anchor="w",
-                         font=ctk.CTkFont(size=12)).pack(side="left", fill="x", expand=True, padx=8)
-
-            status_label = ctk.CTkLabel(row, text=job.status, width=80,
-                                         text_color=status_colors.get(job.status, "gray"),
-                                         font=ctk.CTkFont(size=12, weight="bold"))
-            status_label.pack(side="right", padx=(4, 8))
-
-            if job.status == "Pending":
-                job_id = job.id
-                ctk.CTkButton(row, text="✕", width=30, height=26,
-                              fg_color="#555555", hover_color="#c0392b",
-                              command=lambda jid=job_id: self._queue_remove_job(jid)
-                              ).pack(side="right", padx=4)
-
-            self._queue_widgets[job.id] = {"row": row, "status": status_label}
-
-    def _queue_remove_job(self, job_id):
-        self._queue_jobs = [j for j in self._queue_jobs if j.id != job_id]
-        self._queue_refresh_list()
-
-    def _queue_clear_done(self):
-        self._queue_jobs = [j for j in self._queue_jobs if j.status in ("Pending", "Running")]
-        self._queue_refresh_list()
-
-    def _set_queue_busy(self, busy):
-        self._queue_busy = busy
-        self.queue_run_btn.configure(state="disabled" if busy else "normal")
-        self.queue_cancel_btn.configure(state="normal" if busy else "disabled")
-
-    def _queue_cancel(self):
-        if hasattr(self, "_queue_ctx"):
-            self._queue_ctx.cancel()
-
-    # ── Queue: start processing ───────────────────────────────────────────
-    def _queue_start(self):
-        if self._queue_busy:
-            return
-        pending = [j for j in self._queue_jobs if j.status == "Pending"]
-        if not pending:
-            messagebox.showinfo("Queue", "No pending jobs to process.")
-            return
-        ffmpeg = get_ffmpeg()
-        if not ffmpeg:
-            messagebox.showerror("Error", "FFmpeg not found.")
-            return
-        self._queue_ctx = TaskContext()
-        self._set_queue_busy(True)
-        self._log_clear()
-        self._log(f"Starting queue: {len(pending)} job(s)")
-        self.queue_progress.set(0)
-        self.queue_status.configure(text="Starting queue…")
-        threading.Thread(target=self._queue_worker, args=(ffmpeg,), daemon=True).start()
-
-    def _queue_worker(self, ffmpeg):
-        ctx = self._queue_ctx
-        pending = [j for j in self._queue_jobs if j.status == "Pending"]
-        total = len(pending)
-
-        for i, job in enumerate(pending, 1):
-            if ctx.cancelled:
-                job.status = "Cancelled"
-                for rj in pending[i:]:
-                    rj.status = "Cancelled"
+                task["status"] = "Cancelled"
+                self._ui(lambda: self._merge_update_task_ui(task, "Cancelled", "#f39c12"))
+            elif success:
+                task["status"] = "Done"
+                out_size = file_size_str(output)
                 self._ui(lambda: (
-                    self._log("\nQueue cancelled."),
-                    self._queue_refresh_list(),
+                    self._merge_update_task_ui(task, f"✓ {out_size}", "#27ae60"),
+                    task["pbar"].set(1.0),
+                    task["pbar_lbl"].configure(text=f"100%  {out_size}"),
+                    self._log(f"✓ Merge done: {task['description']} → {out_size}"),
                 ))
-                break
-
-            job.status = "Running"
-            self._ui(lambda j=job, idx=i: (
-                self._log(f"\n──── [{idx}/{total}] {j.description} ────"),
-                self._queue_refresh_list(),
-                self.queue_status.configure(text=f"Job {idx}/{total}: {j.description}"),
-            ))
-
-            try:
-                if job.job_type == "compress":
-                    success = self._queue_run_compress(ctx, ffmpeg, job)
-                elif job.job_type == "merge":
-                    success = self._queue_run_merge(ctx, ffmpeg, job)
-                else:
-                    success = False
-
-                if ctx.cancelled:
-                    job.status = "Cancelled"
-                elif success:
-                    job.status = "Done"
-                    job.result = "Success"
-                else:
-                    job.status = "Failed"
-                    job.result = "FFmpeg error"
-            except Exception as e:
-                job.status = "Failed"
-                job.result = str(e)
-                self._ui(lambda err=e: self._log(f"ERROR: {err}"))
-
-            self._ui(lambda j=job, idx=i: (
-                self._log(f"  → {j.status}" + (f" ({j.result})" if j.result else "")),
-                self._queue_refresh_list(),
-                self.queue_progress.set(idx / total),
-            ))
-
-        if not ctx.cancelled:
-            done_count = sum(1 for j in pending if j.status == "Done")
-            fail_count = sum(1 for j in pending if j.status == "Failed")
+            else:
+                task["status"] = "Failed"
+                self._ui(lambda: (
+                    self._merge_update_task_ui(task, "Failed", "#e74c3c"),
+                    self._log(f"✗ Merge failed: {task['description']}"),
+                ))
+        except Exception as e:
+            task["status"] = "Failed"
             self._ui(lambda: (
-                self._log(f"\n═══ Queue complete: {done_count}/{total} succeeded, {fail_count} failed ═══"),
-                self.queue_progress.set(1.0),
-                self.queue_status.configure(text=f"Queue done — {done_count}/{total} succeeded"),
-                self._queue_refresh_list(),
+                self._merge_update_task_ui(task, "Failed", "#e74c3c"),
+                self._log(f"ERROR: {e}"),
             ))
+        finally:
+            self._ui(self._merge_update_count)
 
-        self._ui(lambda: self._set_queue_busy(False))
+    def _merge_update_task_ui(self, task, status_text, color):
+        """Update a task card's status badge and disable buttons when finished."""
+        if not task["card"].winfo_exists():
+            return
+        task["status_lbl"].configure(text=status_text, text_color=color)
+        if task["status"] in ("Done", "Failed", "Cancelled"):
+            task["pause_btn"].configure(state="disabled")
+            task["cancel_btn"].configure(state="disabled")
 
-    # ── Queue: compress job runner ────────────────────────────────────────
-    def _queue_run_compress(self, ctx, ffmpeg, job):
-        p = job.params
-        src, dst = p["src"], p["dst"]
-        mode, preset = p["mode"], p.get("preset", "medium")
-        src_path, dst_path = Path(src).resolve(), Path(dst).resolve()
-        duration = probe_duration(ffmpeg, str(src_path))
-        in_gb = src_path.stat().st_size / 1e9
-
-        if has_encoder(ffmpeg, "libx265"):
-            codec, extra = "libx265", ["-tag:v", "hvc1"]
+    def _merge_toggle_pause(self, task):
+        ctx = task["ctx"]
+        if ctx.paused:
+            ctx.resume()
+            task["status"] = "Running"
+            task["pause_btn"].configure(text="⏸")
+            task["status_lbl"].configure(text="Running", text_color="#3498db")
+            self._log(f"▶ Resumed: {task['description']}")
         else:
-            codec, extra = "libx264", []
+            ctx.pause()
+            task["status"] = "Paused"
+            task["pause_btn"].configure(text="▶")
+            task["status_lbl"].configure(text="Paused", text_color="#f39c12")
+            self._log(f"⏸ Paused: {task['description']}")
 
-        self._ui(lambda: self._log(f"  Input: {in_gb:.2f} GB, {fmt_time(duration)}"))
+    def _merge_cancel_task(self, task):
+        task["ctx"].cancel()
+        task["status"] = "Cancelled"
+        self._merge_update_task_ui(task, "Cancelled", "#f39c12")
+        self._log(f"✕ Cancelled: {task['description']}")
 
-        common_out = [
-            "-map", "0:v:0", "-map", "0:a?",
-            "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k",
-            "-movflags", "+faststart",
-        ]
+    def _merge_clear_done(self):
+        keep = []
+        for t in self._merge_tasks:
+            if t["status"] in ("Running", "Paused"):
+                keep.append(t)
+            else:
+                if t["card"].winfo_exists():
+                    t["card"].destroy()
+        self._merge_tasks = keep
+        self._merge_update_count()
+        if not self._merge_tasks:
+            self._merge_empty_lbl = ctk.CTkLabel(
+                self.merge_task_frame,
+                text="No tasks. Click '▶ Merge' to start a merge.\nMultiple merges run simultaneously.",
+                text_color="gray", justify="center")
+            self._merge_empty_lbl.pack(pady=30)
 
-        crf = p.get("crf")
-        reduce_pct = p.get("reduce_pct")
-        target_gb = p.get("target_gb")
-
-        if reduce_pct is not None:
-            target_gb = in_gb * (1 - reduce_pct / 100)
-
-        if target_gb:
-            if not duration:
-                self._ui(lambda: self._log("  ERROR: Could not read duration for target-size mode."))
-                return False
-            total_kbps = target_gb * 1e9 * 8 / duration / 1000
-            video_kbps = int((total_kbps - AUDIO_KBPS) * 0.96)
-            if video_kbps < 300:
-                self._ui(lambda: self._log(f"  ERROR: Target too small ({video_kbps} kbps)."))
-                return False
-            with tempfile.TemporaryDirectory() as tmp:
-                if codec == "libx265":
-                    p1 = ["-x265-params", "pass=1:stats=pass.log"]
-                    p2 = ["-x265-params", "pass=2:stats=pass.log"]
-                else:
-                    p1 = ["-pass", "1", "-passlogfile", "pass"]
-                    p2 = ["-pass", "2", "-passlogfile", "pass"]
-                base = ["-i", str(src_path), "-c:v", codec, "-b:v", f"{video_kbps}k", "-preset", preset]
-                if not self._run_ffmpeg(ctx, ffmpeg, base + p1 + ["-an", "-f", "null", os.devnull],
-                                        duration, "Pass 1/2", cwd=tmp,
-                                        progress_bar=self.queue_progress,
-                                        status_label=self.queue_status):
-                    return False
-                if not self._run_ffmpeg(ctx, ffmpeg, base + p2 + extra + common_out + [str(dst_path)],
-                                        duration, "Pass 2/2", cwd=tmp,
-                                        progress_bar=self.queue_progress,
-                                        status_label=self.queue_status):
-                    return False
+    def _merge_update_count(self):
+        running = sum(1 for t in self._merge_tasks if t["status"] in ("Running", "Paused"))
+        done = sum(1 for t in self._merge_tasks if t["status"] == "Done")
+        total = len(self._merge_tasks)
+        if total:
+            self._merge_count_lbl.configure(text=f"{running} running, {done} done, {total} total")
         else:
-            args = ["-i", str(src_path), "-c:v", codec, "-crf", str(crf),
-                    "-preset", preset] + extra + common_out + [str(dst_path)]
-            if not self._run_ffmpeg(ctx, ffmpeg, args, duration, "Encoding",
-                                    progress_bar=self.queue_progress,
-                                    status_label=self.queue_status):
-                return False
-
-        if ctx.cancelled:
-            return False
-        out_gb = dst_path.stat().st_size / 1e9
-        pct_smaller = (1 - out_gb / in_gb) * 100 if in_gb > 0 else 0
-        self._ui(lambda: self._log(f"  ✓ {in_gb:.2f} GB → {out_gb:.2f} GB ({pct_smaller:.0f}% smaller)"))
-        return True
-
-    # ── Queue: merge job runner ───────────────────────────────────────────
-    def _queue_run_merge(self, ctx, ffmpeg, job):
-        p = job.params
-        video, audio, output = p["video"], p["audio"], p["output"]
-        shortest, bitrate = p["shortest"], p["bitrate"]
-        duration = probe_duration(ffmpeg, video)
-
-        args = [
-            "-i", video, "-i", audio,
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", bitrate,
-        ]
-        if shortest:
-            args.append("-shortest")
-        args.append(output)
-
-        if not self._run_ffmpeg(ctx, ffmpeg, args, duration, "Merging",
-                                progress_bar=self.queue_progress,
-                                status_label=self.queue_status):
-            return False
-        if ctx.cancelled:
-            return False
-        out_size = file_size_str(output)
-        self._ui(lambda: self._log(f"  ✓ Merged → {out_size}"))
-        return True
+            self._merge_count_lbl.configure(text="")
 
     # ══════════════════════════════════════════════════════════════════════
-    #  SHARED FFmpeg runner
+    #  SHARED FFmpeg runner  (high-perf: -threads 0, HIGH_PRIORITY_CLASS)
     # ══════════════════════════════════════════════════════════════════════
     def _run_ffmpeg(self, ctx: TaskContext, ffmpeg, args, duration, label,
                     cwd=None, progress_bar=None, status_label=None) -> bool:
         """Run a single ffmpeg command with progress tracking. Returns True on success."""
-        cmd = [ffmpeg, "-y"] + args
+        cmd = [ffmpeg, "-y", "-threads", "0"] + args
         # Insert progress flags before the last arg (output)
         cmd = cmd[:-1] + ["-progress", "pipe:1", "-nostats", cmd[-1]]
         started = time.time()
-        last_ui_update = 0.0  # throttle UI redraws to max ~4/sec
+        last_ui_update = 0.0
 
         with tempfile.TemporaryFile() as err:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=err,
-                cwd=cwd, creationflags=subprocess.CREATE_NO_WINDOW,
+                cwd=cwd, creationflags=_FF_FLAGS,
             )
             ctx.proc = proc
-            # Read raw bytes with small buffer to avoid back-pressuring FFmpeg
             buf = b""
             while True:
                 chunk = proc.stdout.read(512)
@@ -1379,7 +1173,6 @@ class App(ctk.CTk):
                     self._ui(lambda: self._log("Cancelled."))
                     return False
                 buf += chunk
-                # Process complete lines
                 while b"\n" in buf:
                     raw_line, buf = buf.split(b"\n", 1)
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1392,18 +1185,18 @@ class App(ctk.CTk):
                         if duration > 0:
                             now = time.time()
                             if now - last_ui_update < 0.25:
-                                continue  # skip — too soon since last redraw
+                                continue
                             last_ui_update = now
                             pct = min(done_sec / duration, 1.0)
-                            elapsed = now - started
+                            elapsed = now - started - ctx.pause_total
                             eta = (elapsed / pct - elapsed) if pct > 0.01 else 0
                             if progress_bar and status_label:
                                 self._ui(lambda p=pct, d=done_sec, e=eta, pb=progress_bar, sl=status_label: (
-                                    pb.set(p),
+                                    pb.set(p) if pb.winfo_exists() else None,
                                     sl.configure(
                                         text=f"{label}  {p*100:5.1f}%  "
                                              f"{fmt_time(d)}/{fmt_time(duration)}  ETA {fmt_time(e)}"
-                                    ),
+                                    ) if sl.winfo_exists() else None,
                                 ))
             proc.wait()
             ctx.proc = None
