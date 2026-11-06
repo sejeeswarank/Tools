@@ -433,7 +433,7 @@ class App(ctk.CTk):
     def _browse_comp_input(self):
         path = filedialog.askopenfilename(
             title="Select Video",
-            filetypes=[("Video files", " ".join(VIDEO_EXTS)), ("All files", "*.*")]
+            filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
         )
         if path:
             self.comp_input.delete(0, "end")
@@ -446,7 +446,7 @@ class App(ctk.CTk):
     def _browse_comp_output(self):
         path = filedialog.asksaveasfilename(
             title="Save Compressed Video", defaultextension=".mp4",
-            filetypes=[("MP4", "*.mp4"), ("MKV", "*.mkv"), ("All files", "*.*")]
+            filetypes=[("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
         )
         if path:
             self.comp_output.delete(0, "end")
@@ -913,7 +913,7 @@ class App(ctk.CTk):
     def _browse_merge_video(self):
         path = filedialog.askopenfilename(
             title="Select Video",
-            filetypes=[("Video files", " ".join(VIDEO_EXTS)), ("All files", "*.*")]
+            filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
         )
         if path:
             self.merge_video.delete(0, "end")
@@ -923,7 +923,7 @@ class App(ctk.CTk):
     def _browse_merge_audio(self):
         path = filedialog.askopenfilename(
             title="Select Audio",
-            filetypes=[("Audio files", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a *.wma"), ("All files", "*.*")]
+            filetypes=[("All files", "*.*"), ("Audio files", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a *.wma")]
         )
         if path:
             self.merge_audio.delete(0, "end")
@@ -933,7 +933,7 @@ class App(ctk.CTk):
     def _browse_merge_output(self):
         path = filedialog.asksaveasfilename(
             title="Save Merged File", defaultextension=".mp4",
-            filetypes=[("MP4", "*.mp4"), ("MKV", "*.mkv"), ("All files", "*.*")]
+            filetypes=[("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
         )
         if path:
             self.merge_output.delete(0, "end")
