@@ -348,7 +348,7 @@ class App(ctk.CTk):
     def _browse_comp_input(self):
         path = filedialog.askopenfilename(
             title="Select Video",
-            filetypes=[ ("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+            filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
         )
         if path:
             self.comp_input.delete(0, "end")
@@ -362,7 +362,7 @@ class App(ctk.CTk):
         path = filedialog.asksaveasfilename(
             title="Save Compressed Video",
             defaultextension=".mp4",
-            filetypes=[("MP4", "*.mp4"), ("MKV", "*.mkv"), ]
+            filetypes=[("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
         )
         if path:
             self.comp_output.delete(0, "end")
@@ -909,18 +909,31 @@ class App(ctk.CTk):
         ctk.CTkLabel(row, text="Input Video:", width=100, anchor="w").pack(side="left")
         inp = ctk.CTkEntry(row, placeholder_text="Select video file…")
         inp.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_file(
-            inp, "Select Video", [("All", "*.*"), ("Video", " ".join(VIDEO_EXTS))]
-        )).pack(side="right")
+
+        def _browse_comp_inp():
+            path = filedialog.askopenfilename(
+                title="Select Video",
+                filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+            )
+            if path:
+                inp.delete(0, "end")
+                inp.insert(0, path)
+                # Auto-fill output if it's empty
+                if not out.get().strip():
+                    p = Path(path)
+                    out.delete(0, "end")
+                    out.insert(0, str(p.with_name(p.stem + "_compressed.mp4")))
+
+        ctk.CTkButton(row, text="Browse", width=70, command=_browse_comp_inp).pack(side="right")
 
         # Output file
         row = ctk.CTkFrame(dlg, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=4)
         ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
-        out = ctk.CTkEntry(row, placeholder_text="Save as…")
+        out = ctk.CTkEntry(row, placeholder_text="Auto-filled from input (or Browse)…")
         out.pack(side="left", fill="x", expand=True, padx=(4, 4))
         ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_save(
-            out, "Save As", ".mp4", [("All", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
+            out, "Save As", ".mp4", [("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
         )).pack(side="right")
 
         # Mode
@@ -1001,9 +1014,22 @@ class App(ctk.CTk):
         ctk.CTkLabel(row, text="Video File:", width=100, anchor="w").pack(side="left")
         vid = ctk.CTkEntry(row, placeholder_text="Select video…")
         vid.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_file(
-            vid, "Select Video", [("All", "*.*"), ("Video", " ".join(VIDEO_EXTS)) ]
-        )).pack(side="right")
+
+        def _browse_merge_vid():
+            path = filedialog.askopenfilename(
+                title="Select Video",
+                filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+            )
+            if path:
+                vid.delete(0, "end")
+                vid.insert(0, path)
+                # Auto-fill output if it's empty
+                if not out.get().strip():
+                    p = Path(path)
+                    out.delete(0, "end")
+                    out.insert(0, str(p.with_name(p.stem + "_merged.mp4")))
+
+        ctk.CTkButton(row, text="Browse", width=70, command=_browse_merge_vid).pack(side="right")
 
         # Audio
         row = ctk.CTkFrame(dlg, fg_color="transparent")
@@ -1012,17 +1038,17 @@ class App(ctk.CTk):
         aud = ctk.CTkEntry(row, placeholder_text="Select audio…")
         aud.pack(side="left", fill="x", expand=True, padx=(4, 4))
         ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_file(
-            aud, "Select Audio", [("All", "*.*"), ("Audio", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a")]
+            aud, "Select Audio", [("All files", "*.*"), ("Audio", "*.mp3 *.aac *.wav *.flac *.ogg *.m4a")]
         )).pack(side="right")
 
         # Output
         row = ctk.CTkFrame(dlg, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=4)
         ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
-        out = ctk.CTkEntry(row, placeholder_text="Save as…")
+        out = ctk.CTkEntry(row, placeholder_text="Auto-filled from video (or Browse)…")
         out.pack(side="left", fill="x", expand=True, padx=(4, 4))
         ctk.CTkButton(row, text="Browse", width=70, command=lambda: self._dlg_browse_save(
-            out, "Save As", ".mp4", [("All", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
+            out, "Save As", ".mp4", [("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
         )).pack(side="right")
 
         # Options
