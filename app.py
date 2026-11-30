@@ -200,6 +200,9 @@ class App(ctk.CTk):
         self._concat_files: list[str] = []
         self._concat_busy = False
 
+        # MP4 to MP3 state
+        self._mp3_busy = False
+
         # ── Tab view ──────────────────────────────────────────────────────
         self.tabs = ctk.CTkTabview(self, anchor="nw")
         self.tabs.pack(fill="both", expand=True, padx=12, pady=(8, 0))
@@ -207,6 +210,7 @@ class App(ctk.CTk):
         self._build_compress_tab()
         self._build_merge_tab()
         self._build_concat_tab()
+        self._build_mp3_tab()
 
         # ── Shared log area ───────────────────────────────────────────────
         self.log = ctk.CTkTextbox(self, height=100, font=ctk.CTkFont(family="Consolas", size=12))
@@ -1449,6 +1453,295 @@ class App(ctk.CTk):
             ))
         finally:
             self._ui(lambda: self._set_concat_busy(False))
+
+    # ══════════════════════════════════════════════════════════════════════
+    #  MP4 TO MP3 CONVERTER TAB  (single file or batch folder)
+    # ══════════════════════════════════════════════════════════════════════
+    def _build_mp3_tab(self):
+        tab = self.tabs.add("  MP4 to MP3  ")
+
+        # ── Single / Batch toggle ─────────────────────────────────────────
+        toggle_row = ctk.CTkFrame(tab, fg_color="transparent")
+        toggle_row.pack(fill="x", pady=(6, 4))
+        self.mp3_type = ctk.StringVar(value="single")
+        ctk.CTkRadioButton(toggle_row, text="Single File", variable=self.mp3_type,
+                           value="single", command=self._mp3_type_changed).pack(side="left", padx=(0, 16))
+        ctk.CTkRadioButton(toggle_row, text="Batch Folder (convert all videos)",
+                           variable=self.mp3_type, value="batch",
+                           command=self._mp3_type_changed).pack(side="left")
+
+        # ── Single-file frame ─────────────────────────────────────────────
+        self.mp3_single_frame = ctk.CTkFrame(tab, fg_color="transparent")
+        self.mp3_single_frame.pack(fill="x")
+
+        row = ctk.CTkFrame(self.mp3_single_frame, fg_color="transparent")
+        row.pack(fill="x", pady=(4, 4))
+        ctk.CTkLabel(row, text="Input Video:", width=100, anchor="w").pack(side="left")
+        self.mp3_input = ctk.CTkEntry(row, placeholder_text="Select video file…")
+        self.mp3_input.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ctk.CTkButton(row, text="Browse", width=80,
+                      command=self._browse_mp3_input).pack(side="right")
+
+        row = ctk.CTkFrame(self.mp3_single_frame, fg_color="transparent")
+        row.pack(fill="x", pady=4)
+        ctk.CTkLabel(row, text="Output MP3:", width=100, anchor="w").pack(side="left")
+        self.mp3_output = ctk.CTkEntry(row, placeholder_text="Auto-filled from input (or Browse)…")
+        self.mp3_output.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ctk.CTkButton(row, text="Browse", width=80,
+                      command=self._browse_mp3_output).pack(side="right")
+
+        # ── Batch-folder frame (hidden by default) ────────────────────────
+        self.mp3_batch_frame = ctk.CTkFrame(tab, fg_color="transparent")
+
+        row = ctk.CTkFrame(self.mp3_batch_frame, fg_color="transparent")
+        row.pack(fill="x", pady=(4, 4))
+        ctk.CTkLabel(row, text="Folder:", width=100, anchor="w").pack(side="left")
+        self.mp3_folder = ctk.CTkEntry(row, placeholder_text="Select folder with videos…")
+        self.mp3_folder.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ctk.CTkButton(row, text="Browse", width=80,
+                      command=self._browse_mp3_folder).pack(side="right")
+
+        ctk.CTkLabel(self.mp3_batch_frame,
+                     text="Converts all video files → subfolder 'mp3/'.  Skips already-converted files.",
+                     text_color="gray", wraplength=650, justify="left"
+                     ).pack(anchor="w", pady=(2, 4))
+
+        # ── Audio options ─────────────────────────────────────────────────
+        opts = ctk.CTkFrame(tab)
+        opts.pack(fill="x", pady=(10, 4))
+        ctk.CTkLabel(opts, text="Audio Quality", font=ctk.CTkFont(size=13, weight="bold")
+                     ).pack(anchor="w", padx=10, pady=(8, 4))
+        opts_inner = ctk.CTkFrame(opts, fg_color="transparent")
+        opts_inner.pack(fill="x", padx=10, pady=(0, 10))
+        ctk.CTkLabel(opts_inner, text="MP3 Bitrate:", anchor="w").pack(side="left", padx=(0, 8))
+        self.mp3_bitrate = ctk.CTkComboBox(
+            opts_inner,
+            values=["128k", "192k", "256k", "320k", "VBR Best (~245k)"],
+            width=160, state="readonly")
+        self.mp3_bitrate.set("192k")
+        self.mp3_bitrate.pack(side="left")
+        ctk.CTkLabel(opts_inner, text="(higher bitrate → better audio quality)",
+                     text_color="gray").pack(side="left", padx=12)
+
+        # ── Progress ──────────────────────────────────────────────────────
+        self.mp3_progress = ctk.CTkProgressBar(tab)
+        self.mp3_progress.pack(fill="x", pady=(10, 2))
+        self.mp3_progress.set(0)
+        self.mp3_status = ctk.CTkLabel(tab, text="", text_color="gray")
+        self.mp3_status.pack(anchor="w")
+
+        # ── Action buttons ────────────────────────────────────────────────
+        action_row = ctk.CTkFrame(tab, fg_color="transparent")
+        action_row.pack(fill="x", pady=(6, 4))
+        self.mp3_run_btn = ctk.CTkButton(
+            action_row, text="▶  Convert to MP3", width=170, height=38,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=self._mp3_start)
+        self.mp3_run_btn.pack(side="left")
+        self.mp3_cancel_btn = ctk.CTkButton(
+            action_row, text="Cancel", width=100, height=38,
+            fg_color="#c0392b", hover_color="#e74c3c",
+            command=self._mp3_cancel, state="disabled")
+        self.mp3_cancel_btn.pack(side="left", padx=8)
+
+        self._mp3_type_changed()
+
+    def _mp3_type_changed(self):
+        if self.mp3_type.get() == "batch":
+            self.mp3_single_frame.pack_forget()
+            self.mp3_batch_frame.pack(fill="x", after=self.mp3_single_frame.master.winfo_children()[0])
+        else:
+            self.mp3_batch_frame.pack_forget()
+            self.mp3_single_frame.pack(fill="x", after=self.mp3_single_frame.master.winfo_children()[0])
+
+    def _browse_mp3_input(self):
+        path = filedialog.askopenfilename(
+            title="Select Video",
+            filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+        )
+        if path:
+            self.mp3_input.delete(0, "end")
+            self.mp3_input.insert(0, path)
+            p = Path(path)
+            self.mp3_output.delete(0, "end")
+            self.mp3_output.insert(0, str(p.with_name(p.stem + ".mp3")))
+
+    def _browse_mp3_output(self):
+        path = filedialog.asksaveasfilename(
+            title="Save MP3 File", defaultextension=".mp3",
+            filetypes=[("All files", "*.*"), ("MP3", "*.mp3")]
+        )
+        if path:
+            self.mp3_output.delete(0, "end")
+            self.mp3_output.insert(0, path)
+
+    def _browse_mp3_folder(self):
+        path = filedialog.askdirectory(title="Select Folder with Videos")
+        if path:
+            self.mp3_folder.delete(0, "end")
+            self.mp3_folder.insert(0, path)
+
+    def _set_mp3_busy(self, busy: bool):
+        self._mp3_busy = busy
+        self.mp3_run_btn.configure(state="disabled" if busy else "normal")
+        self.mp3_cancel_btn.configure(state="normal" if busy else "disabled")
+
+    def _mp3_cancel(self):
+        if hasattr(self, "_mp3_ctx"):
+            self._mp3_ctx.cancel()
+
+    def _mp3_quality_args(self) -> list[str]:
+        val = self.mp3_bitrate.get()
+        if val.startswith("VBR"):
+            return ["-q:a", "0"]
+        return ["-b:a", val]
+
+    def _mp3_start(self):
+        if self._mp3_busy:
+            return
+        ffmpeg = get_ffmpeg()
+        if not ffmpeg:
+            messagebox.showerror("Error", "FFmpeg not found.\nInstall it or run: pip install imageio-ffmpeg")
+            return
+
+        q_args = self._mp3_quality_args()
+
+        if self.mp3_type.get() == "batch":
+            folder = self.mp3_folder.get().strip()
+            if not folder or not os.path.isdir(folder):
+                messagebox.showerror("Error", "Please select a valid folder.")
+                return
+            src_dir = Path(folder)
+            exts = {e.lstrip("*").lower() for e in VIDEO_EXTS}
+            files = sorted(f for f in src_dir.iterdir() if f.is_file() and f.suffix.lower() in exts)
+            if not files:
+                messagebox.showerror("Error", "No video files found in that folder.")
+                return
+            self._mp3_ctx = TaskContext()
+            self._set_mp3_busy(True)
+            self._log_clear()
+            self._log(f"Batch MP4 → MP3: {folder}  ({len(files)} file(s))")
+            self.mp3_progress.set(0)
+            self.mp3_status.configure(text="Starting batch…")
+            threading.Thread(
+                target=self._mp3_batch_worker,
+                args=(ffmpeg, src_dir, files, q_args),
+                daemon=True
+            ).start()
+        else:
+            src = self.mp3_input.get().strip()
+            dst = self.mp3_output.get().strip()
+            if not src or not os.path.isfile(src):
+                messagebox.showerror("Error", "Please select a valid input video file.")
+                return
+            if not dst:
+                messagebox.showerror("Error", "Please specify an output MP3 file path.")
+                return
+            self._mp3_ctx = TaskContext()
+            self._set_mp3_busy(True)
+            self._log_clear()
+            self._log(f"MP4 → MP3: {Path(src).name} → {Path(dst).name}")
+            self.mp3_progress.set(0)
+            self.mp3_status.configure(text="Starting…")
+            threading.Thread(
+                target=self._mp3_single_worker,
+                args=(ffmpeg, src, dst, q_args),
+                daemon=True
+            ).start()
+
+    def _mp3_single_worker(self, ffmpeg, src, dst, q_args):
+        ctx = self._mp3_ctx
+        try:
+            dur = probe_duration(ffmpeg, src)
+            args = ["-i", src, "-vn", "-c:a", "libmp3lame"] + q_args + [dst]
+            success = self._run_ffmpeg(ctx, ffmpeg, args, dur, "Converting",
+                                       progress_bar=self.mp3_progress,
+                                       status_label=self.mp3_status)
+            if ctx.cancelled:
+                self._ui(lambda: (
+                    self._log("MP3 conversion cancelled."),
+                    self.mp3_status.configure(text="Cancelled"),
+                ))
+            elif success:
+                out_size = file_size_str(dst)
+                self._ui(lambda: (
+                    self._log(f"✓ Converted → {Path(dst).name} ({out_size})"),
+                    self.mp3_progress.set(1.0),
+                    self.mp3_status.configure(text=f"Done — {out_size}"),
+                ))
+            else:
+                self._ui(lambda: (
+                    self._log("✗ Conversion failed — see log above."),
+                    self.mp3_status.configure(text="Failed"),
+                ))
+        except Exception as e:
+            self._ui(lambda err=e: (
+                self._log(f"ERROR: {err}"),
+                self.mp3_status.configure(text="Failed"),
+            ))
+        finally:
+            self._ui(lambda: self._set_mp3_busy(False))
+
+    def _mp3_batch_worker(self, ffmpeg, src_dir, files, q_args):
+        ctx = self._mp3_ctx
+        dst_dir = src_dir / "mp3"
+        dst_dir.mkdir(exist_ok=True)
+        total = len(files)
+        done_count = 0
+        failed = 0
+
+        for i, f in enumerate(files, 1):
+            if ctx.cancelled:
+                self._ui(lambda: self._log("Batch MP3 conversion cancelled."))
+                break
+            out = dst_dir / (f.stem + ".mp3")
+            if out.exists():
+                done_count += 1
+                self._ui(lambda name=f.name, dc=done_count: (
+                    self._log(f"  Skipping (exists): {name}"),
+                    self.mp3_progress.set(dc / total),
+                    self.mp3_status.configure(text=f"Batch: {dc}/{total} complete"),
+                ))
+                continue
+
+            tmp = dst_dir / (f.stem + ".part.mp3")
+            dur = probe_duration(ffmpeg, str(f))
+            self._ui(lambda name=f.name, idx=i: self._log(f"\n[{idx}/{total}] {name}"))
+
+            args = ["-i", str(f), "-vn", "-c:a", "libmp3lame"] + q_args + [str(tmp)]
+            success = self._run_ffmpeg(ctx, ffmpeg, args, dur, f"[{i}/{total}]",
+                                       progress_bar=self.mp3_progress,
+                                       status_label=self.mp3_status)
+            if ctx.cancelled:
+                tmp.unlink(missing_ok=True)
+                break
+
+            if success:
+                try:
+                    tmp.replace(out)
+                    done_count += 1
+                    out_size = file_size_str(str(out))
+                    self._ui(lambda name=out.name, sz=out_size: self._log(f"  ✓ {name} ({sz})"))
+                except Exception as e:
+                    failed += 1
+                    self._ui(lambda name=f.name, err=e: self._log(f"  ✗ Rename failed: {name} — {err}"))
+            else:
+                failed += 1
+                tmp.unlink(missing_ok=True)
+                self._ui(lambda name=f.name: self._log(f"  ✗ Failed: {name}"))
+
+            self._ui(lambda dc=done_count, fl=failed: (
+                self.mp3_progress.set(dc / total),
+                self.mp3_status.configure(text=f"Batch: {dc}/{total}, {fl} failed"),
+            ))
+
+        if not ctx.cancelled:
+            self._ui(lambda: (
+                self._log(f"\n═══ Batch MP3 complete: {done_count}/{total} succeeded, {failed} failed ═══"),
+                self.mp3_progress.set(1.0),
+                self.mp3_status.configure(text=f"Batch done — {done_count}/{total}"),
+            ))
+        self._ui(lambda: self._set_mp3_busy(False))
 
     # ══════════════════════════════════════════════════════════════════════
     #  SHARED FFmpeg runner  (high-perf: -threads 0, HIGH_PRIORITY_CLASS)
