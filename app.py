@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -1214,8 +1215,10 @@ class App(ctk.CTk):
         opts_inner.pack(fill="x", padx=10, pady=8)
         self.concat_reencode = ctk.CTkCheckBox(
             opts_inner,
-            text="Re-encode  (enable if clips have different codecs / resolutions)")
+            text="Force re-encode  (only if clips have different codecs/resolutions)")
         self.concat_reencode.pack(side="left")
+        ctk.CTkLabel(opts_inner, text="Default: Instant lossless copy (original quality)",
+                     text_color="gray").pack(side="right")
 
         # ── Progress ──────────────────────────────────────────────────────
         self.concat_progress = ctk.CTkProgressBar(tab)
@@ -1321,7 +1324,8 @@ class App(ctk.CTk):
     def _concat_auto_output(self):
         if self._concat_files and not self.concat_output.get().strip():
             first = Path(self._concat_files[0])
-            out = first.with_name(first.stem + "_joined.mp4")
+            ext = first.suffix or ".mp4"
+            out = first.with_name(first.stem + "_joined" + ext)
             self.concat_output.delete(0, "end")
             self.concat_output.insert(0, str(out))
 
@@ -1382,14 +1386,13 @@ class App(ctk.CTk):
     def _concat_worker(self, ffmpeg, files, output, reencode):
         ctx = self._concat_ctx
         try:
-            # Calculate total duration for progress
-            total_dur = 0.0
-            for f in files:
-                d = probe_duration(ffmpeg, f)
-                total_dur += d
+            # Probe all clip durations in parallel for fast startup
+            with ThreadPoolExecutor(max_workers=min(len(files), 8)) as pool:
+                durations = list(pool.map(lambda f: probe_duration(ffmpeg, f), files))
+            total_dur = sum(durations)
+            for f, d in zip(files, durations):
                 self._ui(lambda name=Path(f).name, dur=d: self._log(
                     f"  {name}: {fmt_time(dur)}"))
-
             self._ui(lambda td=total_dur: self._log(
                 f"  Total duration: {fmt_time(td)}"))
 
@@ -1397,28 +1400,36 @@ class App(ctk.CTk):
             with tempfile.NamedTemporaryFile(mode="w", suffix=".txt",
                                               delete=False, encoding="utf-8") as tf:
                 for f in files:
-                    # Escape single quotes in paths for ffmpeg concat
                     safe = f.replace("'", "'\\''")
                     tf.write(f"file '{safe}'\n")
                 concat_list = tf.name
 
             try:
                 if reencode:
-                    # Re-encode: handles mixed codecs/resolutions
-                    if has_encoder(ffmpeg, "libx265"):
-                        enc = ["-c:v", "libx265", "-crf", "23", "-preset", "medium",
-                               "-tag:v", "hvc1"]
+                    # Re-encode: prefer GPU NVENC for max speed, fallback to fast CPU
+                    if has_encoder(ffmpeg, "h264_nvenc"):
+                        enc = ["-c:v", "h264_nvenc", "-cq", "20", "-preset", "p4"]
+                        enc_name = "NVENC H.264 GPU"
+                    elif has_encoder(ffmpeg, "hevc_nvenc"):
+                        enc = ["-c:v", "hevc_nvenc", "-cq", "22", "-preset", "p4"]
+                        enc_name = "NVENC HEVC GPU"
                     else:
-                        enc = ["-c:v", "libx264", "-crf", "23", "-preset", "medium"]
+                        enc = ["-c:v", "libx264", "-crf", "20", "-preset", "veryfast"]
+                        enc_name = "libx264 veryfast CPU"
                     args = ["-f", "concat", "-safe", "0", "-i", concat_list] + enc + [
-                        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-                        output]
-                    self._ui(lambda: self._log("  Mode: Re-encode (handles mixed formats)"))
+                        "-c:a", "aac", "-b:a", "192k", output]
+                    self._ui(lambda en=enc_name: self._log(f"  Mode: Re-encode ({en})"))
                 else:
-                    # Stream copy: fastest, requires same codec/resolution
-                    args = ["-f", "concat", "-safe", "0", "-i", concat_list,
-                            "-c", "copy", "-movflags", "+faststart", output]
-                    self._ui(lambda: self._log("  Mode: Stream copy (fast, same format clips)"))
+                    # Pure lossless stream copy — max disk/I/O speed, zero quality loss
+                    out_ext = Path(output).suffix.lower()
+                    if out_ext == ".mp4":
+                        # Drop subtitles/attachments that .mp4 cannot mux cleanly
+                        map_args = ["-map", "0:v:0", "-map", "0:a?", "-sn", "-dn"]
+                    else:
+                        map_args = ["-map", "0"]
+                    args = ["-f", "concat", "-safe", "0", "-i", concat_list] + map_args + [
+                        "-c", "copy", output]
+                    self._ui(lambda: self._log("  Mode: Lossless stream copy (max speed, original quality)"))
 
                 success = self._run_ffmpeg(ctx, ffmpeg, args, total_dur, "Joining",
                                            progress_bar=self.concat_progress,
