@@ -196,12 +196,17 @@ class App(ctk.CTk):
         # Merge state — list of active/finished task dicts
         self._merge_tasks: list[dict] = []
 
-        # ── Tab view (only 2 tabs now) ────────────────────────────────────
+        # Concat state
+        self._concat_files: list[str] = []
+        self._concat_busy = False
+
+        # ── Tab view ──────────────────────────────────────────────────────
         self.tabs = ctk.CTkTabview(self, anchor="nw")
         self.tabs.pack(fill="both", expand=True, padx=12, pady=(8, 0))
 
         self._build_compress_tab()
         self._build_merge_tab()
+        self._build_concat_tab()
 
         # ── Shared log area ───────────────────────────────────────────────
         self.log = ctk.CTkTextbox(self, height=100, font=ctk.CTkFont(family="Consolas", size=12))
@@ -1144,6 +1149,306 @@ class App(ctk.CTk):
             self._merge_count_lbl.configure(text=f"{running} running, {done} done, {total} total")
         else:
             self._merge_count_lbl.configure(text="")
+
+    # ══════════════════════════════════════════════════════════════════════
+    #  JOIN CLIPS TAB  (concatenate 2+ videos into one)
+    # ══════════════════════════════════════════════════════════════════════
+    def _build_concat_tab(self):
+        tab = self.tabs.add("  Join Clips  ")
+
+        # ── File list section ─────────────────────────────────────────────
+        list_header = ctk.CTkFrame(tab, fg_color="transparent")
+        list_header.pack(fill="x", pady=(6, 2))
+        ctk.CTkLabel(list_header, text="Video Clips (drag order = join order)",
+                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        self._concat_count_lbl = ctk.CTkLabel(list_header, text="0 files",
+                                               text_color="gray",
+                                               font=ctk.CTkFont(size=11))
+        self._concat_count_lbl.pack(side="left", padx=10)
+
+        # ── Buttons row: Add / Remove / Move ──────────────────────────────
+        btn_bar = ctk.CTkFrame(tab, fg_color="transparent")
+        btn_bar.pack(fill="x", pady=(2, 4))
+        ctk.CTkButton(btn_bar, text="+ Add Files", width=110, height=32,
+                      command=self._concat_add_files).pack(side="left")
+        ctk.CTkButton(btn_bar, text="Remove", width=80, height=32,
+                      fg_color="#c0392b", hover_color="#e74c3c",
+                      command=self._concat_remove).pack(side="left", padx=4)
+        ctk.CTkButton(btn_bar, text="▲ Up", width=60, height=32,
+                      fg_color="#555555", hover_color="#666666",
+                      command=self._concat_move_up).pack(side="left", padx=2)
+        ctk.CTkButton(btn_bar, text="▼ Down", width=70, height=32,
+                      fg_color="#555555", hover_color="#666666",
+                      command=self._concat_move_down).pack(side="left", padx=2)
+        ctk.CTkButton(btn_bar, text="Clear All", width=80, height=32,
+                      fg_color="#555555", hover_color="#666666",
+                      command=self._concat_clear_all).pack(side="right")
+
+        # ── Scrollable file list ──────────────────────────────────────────
+        self.concat_list_frame = ctk.CTkScrollableFrame(tab, height=180)
+        self.concat_list_frame.pack(fill="both", expand=True, pady=(0, 4))
+        self._concat_empty_lbl = ctk.CTkLabel(
+            self.concat_list_frame,
+            text="No clips added.\nClick '+ Add Files' to select videos to join.",
+            text_color="gray", justify="center")
+        self._concat_empty_lbl.pack(pady=30)
+        self._concat_selected_idx: int | None = None
+
+        # ── Output row ────────────────────────────────────────────────────
+        row = ctk.CTkFrame(tab, fg_color="transparent")
+        row.pack(fill="x", pady=4)
+        ctk.CTkLabel(row, text="Output File:", width=100, anchor="w").pack(side="left")
+        self.concat_output = ctk.CTkEntry(row, placeholder_text="Auto-filled (or Browse)…")
+        self.concat_output.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        ctk.CTkButton(row, text="Browse", width=80,
+                      command=self._browse_concat_output).pack(side="right")
+
+        # ── Options ───────────────────────────────────────────────────────
+        opts = ctk.CTkFrame(tab)
+        opts.pack(fill="x", pady=(4, 4))
+        opts_inner = ctk.CTkFrame(opts, fg_color="transparent")
+        opts_inner.pack(fill="x", padx=10, pady=8)
+        self.concat_reencode = ctk.CTkCheckBox(
+            opts_inner,
+            text="Re-encode  (enable if clips have different codecs / resolutions)")
+        self.concat_reencode.pack(side="left")
+
+        # ── Progress ──────────────────────────────────────────────────────
+        self.concat_progress = ctk.CTkProgressBar(tab)
+        self.concat_progress.pack(fill="x", pady=(6, 2))
+        self.concat_progress.set(0)
+        self.concat_status = ctk.CTkLabel(tab, text="", text_color="gray")
+        self.concat_status.pack(anchor="w")
+
+        # ── Action buttons ────────────────────────────────────────────────
+        action_row = ctk.CTkFrame(tab, fg_color="transparent")
+        action_row.pack(fill="x", pady=(4, 4))
+        self.concat_run_btn = ctk.CTkButton(
+            action_row, text="▶  Join", width=160, height=38,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=self._concat_start)
+        self.concat_run_btn.pack(side="left")
+        self.concat_cancel_btn = ctk.CTkButton(
+            action_row, text="Cancel", width=100, height=38,
+            fg_color="#c0392b", hover_color="#e74c3c",
+            command=self._concat_cancel, state="disabled")
+        self.concat_cancel_btn.pack(side="left", padx=8)
+
+    # ── Concat: file management ───────────────────────────────────────────
+    def _concat_add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select Video Clips",
+            filetypes=[("All files", "*.*"), ("Video files", " ".join(VIDEO_EXTS))]
+        )
+        if paths:
+            self._concat_files.extend(paths)
+            self._concat_refresh_list()
+            self._concat_auto_output()
+
+    def _concat_remove(self):
+        if self._concat_selected_idx is not None and 0 <= self._concat_selected_idx < len(self._concat_files):
+            del self._concat_files[self._concat_selected_idx]
+            self._concat_selected_idx = None
+            self._concat_refresh_list()
+
+    def _concat_move_up(self):
+        idx = self._concat_selected_idx
+        if idx is not None and idx > 0:
+            self._concat_files[idx - 1], self._concat_files[idx] = \
+                self._concat_files[idx], self._concat_files[idx - 1]
+            self._concat_selected_idx = idx - 1
+            self._concat_refresh_list()
+
+    def _concat_move_down(self):
+        idx = self._concat_selected_idx
+        if idx is not None and idx < len(self._concat_files) - 1:
+            self._concat_files[idx], self._concat_files[idx + 1] = \
+                self._concat_files[idx + 1], self._concat_files[idx]
+            self._concat_selected_idx = idx + 1
+            self._concat_refresh_list()
+
+    def _concat_clear_all(self):
+        self._concat_files.clear()
+        self._concat_selected_idx = None
+        self._concat_refresh_list()
+
+    def _concat_select(self, idx):
+        self._concat_selected_idx = idx
+        self._concat_refresh_list()
+
+    def _concat_refresh_list(self):
+        for w in self.concat_list_frame.winfo_children():
+            w.destroy()
+
+        if not self._concat_files:
+            self._concat_empty_lbl = ctk.CTkLabel(
+                self.concat_list_frame,
+                text="No clips added.\nClick '+ Add Files' to select videos to join.",
+                text_color="gray", justify="center")
+            self._concat_empty_lbl.pack(pady=30)
+            self._concat_count_lbl.configure(text="0 files")
+            return
+
+        self._concat_count_lbl.configure(text=f"{len(self._concat_files)} file(s)")
+
+        for i, fpath in enumerate(self._concat_files):
+            is_sel = (i == self._concat_selected_idx)
+            fg = "#2a4d6e" if is_sel else "transparent"
+            row = ctk.CTkFrame(self.concat_list_frame, fg_color=fg, corner_radius=4)
+            row.pack(fill="x", pady=1, padx=2)
+            row.bind("<Button-1>", lambda e, idx=i: self._concat_select(idx))
+
+            lbl_num = ctk.CTkLabel(row, text=f"{i+1}.", width=30,
+                                    font=ctk.CTkFont(size=12, weight="bold"))
+            lbl_num.pack(side="left", padx=(6, 4))
+            lbl_num.bind("<Button-1>", lambda e, idx=i: self._concat_select(idx))
+
+            name = Path(fpath).name
+            try:
+                size = file_size_str(fpath)
+            except Exception:
+                size = ""
+            display = f"{name}  ({size})" if size else name
+            lbl = ctk.CTkLabel(row, text=display, anchor="w",
+                               font=ctk.CTkFont(size=12))
+            lbl.pack(side="left", fill="x", expand=True, padx=4)
+            lbl.bind("<Button-1>", lambda e, idx=i: self._concat_select(idx))
+
+    def _concat_auto_output(self):
+        if self._concat_files and not self.concat_output.get().strip():
+            first = Path(self._concat_files[0])
+            out = first.with_name(first.stem + "_joined.mp4")
+            self.concat_output.delete(0, "end")
+            self.concat_output.insert(0, str(out))
+
+    def _browse_concat_output(self):
+        path = filedialog.asksaveasfilename(
+            title="Save Joined Video", defaultextension=".mp4",
+            filetypes=[("All files", "*.*"), ("MP4", "*.mp4"), ("MKV", "*.mkv")]
+        )
+        if path:
+            self.concat_output.delete(0, "end")
+            self.concat_output.insert(0, path)
+
+    # ── Concat: start / cancel ────────────────────────────────────────────
+    def _set_concat_busy(self, busy: bool):
+        self._concat_busy = busy
+        self.concat_run_btn.configure(state="disabled" if busy else "normal")
+        self.concat_cancel_btn.configure(state="normal" if busy else "disabled")
+
+    def _concat_cancel(self):
+        if hasattr(self, "_concat_ctx"):
+            self._concat_ctx.cancel()
+
+    def _concat_start(self):
+        if self._concat_busy:
+            return
+        if len(self._concat_files) < 2:
+            messagebox.showerror("Error", "Add at least 2 video clips to join.")
+            return
+        output = self.concat_output.get().strip()
+        if not output:
+            messagebox.showerror("Error", "Please specify an output file path.")
+            return
+        # Verify all files exist
+        for f in self._concat_files:
+            if not os.path.isfile(f):
+                messagebox.showerror("Error", f"File not found:\n{f}")
+                return
+
+        ffmpeg = get_ffmpeg()
+        if not ffmpeg:
+            messagebox.showerror("Error", "FFmpeg not found.")
+            return
+
+        reencode = bool(self.concat_reencode.get())
+        self._concat_ctx = TaskContext()
+        self._set_concat_busy(True)
+        self._log_clear()
+        self._log(f"Join: {len(self._concat_files)} clips → {Path(output).name}")
+        self.concat_progress.set(0)
+        self.concat_status.configure(text="Starting…")
+
+        threading.Thread(
+            target=self._concat_worker,
+            args=(ffmpeg, list(self._concat_files), output, reencode),
+            daemon=True
+        ).start()
+
+    def _concat_worker(self, ffmpeg, files, output, reencode):
+        ctx = self._concat_ctx
+        try:
+            # Calculate total duration for progress
+            total_dur = 0.0
+            for f in files:
+                d = probe_duration(ffmpeg, f)
+                total_dur += d
+                self._ui(lambda name=Path(f).name, dur=d: self._log(
+                    f"  {name}: {fmt_time(dur)}"))
+
+            self._ui(lambda td=total_dur: self._log(
+                f"  Total duration: {fmt_time(td)}"))
+
+            # Build concat list file
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".txt",
+                                              delete=False, encoding="utf-8") as tf:
+                for f in files:
+                    # Escape single quotes in paths for ffmpeg concat
+                    safe = f.replace("'", "'\\''")
+                    tf.write(f"file '{safe}'\n")
+                concat_list = tf.name
+
+            try:
+                if reencode:
+                    # Re-encode: handles mixed codecs/resolutions
+                    if has_encoder(ffmpeg, "libx265"):
+                        enc = ["-c:v", "libx265", "-crf", "23", "-preset", "medium",
+                               "-tag:v", "hvc1"]
+                    else:
+                        enc = ["-c:v", "libx264", "-crf", "23", "-preset", "medium"]
+                    args = ["-f", "concat", "-safe", "0", "-i", concat_list] + enc + [
+                        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                        output]
+                    self._ui(lambda: self._log("  Mode: Re-encode (handles mixed formats)"))
+                else:
+                    # Stream copy: fastest, requires same codec/resolution
+                    args = ["-f", "concat", "-safe", "0", "-i", concat_list,
+                            "-c", "copy", "-movflags", "+faststart", output]
+                    self._ui(lambda: self._log("  Mode: Stream copy (fast, same format clips)"))
+
+                success = self._run_ffmpeg(ctx, ffmpeg, args, total_dur, "Joining",
+                                           progress_bar=self.concat_progress,
+                                           status_label=self.concat_status)
+            finally:
+                try:
+                    os.unlink(concat_list)
+                except Exception:
+                    pass
+
+            if ctx.cancelled:
+                self._ui(lambda: (
+                    self._log("Join cancelled."),
+                    self.concat_status.configure(text="Cancelled"),
+                ))
+            elif success:
+                out_size = file_size_str(output)
+                self._ui(lambda: (
+                    self._log(f"\n✓ Joined {len(files)} clips → {out_size}"),
+                    self.concat_progress.set(1.0),
+                    self.concat_status.configure(text=f"Done — {out_size}"),
+                ))
+            else:
+                self._ui(lambda: (
+                    self._log("✗ Join failed — see log above."),
+                    self.concat_status.configure(text="Failed"),
+                ))
+        except Exception as e:
+            self._ui(lambda err=e: (
+                self._log(f"ERROR: {err}"),
+                self.concat_status.configure(text="Failed"),
+            ))
+        finally:
+            self._ui(lambda: self._set_concat_busy(False))
 
     # ══════════════════════════════════════════════════════════════════════
     #  SHARED FFmpeg runner  (high-perf: -threads 0, HIGH_PRIORITY_CLASS)
