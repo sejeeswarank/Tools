@@ -24,6 +24,17 @@ Tools/
   - Built with `customtkinter` for a modern dark-mode Windows interface.
   - **Compress Video tab**: Browse input/output files, 3 compression modes (Reduce by %, Target size GB, CRF), preset selector, real-time progress bar with ETA, cancel button.
   - **Merge Audio+Video tab**: Browse video/audio/output files, shortest-stream checkbox, bitrate selector.
+  - **Join Clips tab**: Concatenate 2+ video clips into a single file via FFmpeg concat demuxer.
+    - Scrollable file list with click-to-select, Add/Remove/Move Up/Move Down/Clear All controls.
+    - Parallel clip duration probing via `ThreadPoolExecutor` (up to 8 workers) and auto-output preserving the first clip's extension (`_joined<ext>`).
+    - **Stream copy mode** (default): Pure lossless `-c copy` without `-movflags +faststart` (avoids slow second-pass multi-GB rewrites); uses `-map 0:v:0 -map 0:a? -sn -dn` for `.mp4` outputs (cleanly handling `.mkv` inputs with subtitles/attachments) and `-map 0 -c copy` for `.mkv` and other containers.
+    - **Force re-encode** checkbox for mixed codecs/resolutions: prefers GPU NVENC (`h264_nvenc` / `hevc_nvenc`) with fast CPU fallback (`libx264 -preset veryfast`).
+    - Progress bar and cancel support; follows the same `TaskContext` / threaded worker / `_ui()` pattern.
+  - **MP4 to MP3 tab**: Extract audio from video files as MP3 via FFmpeg (`libmp3lame`).
+    - **Single File** mode: browse input video with auto-filled `<stem>.mp3` output path (`_mp3_single_worker`).
+    - **Batch Folder** mode: converts all video files matching `VIDEO_EXTS` into an `mp3/` subfolder, skipping existing `.mp3` files and staging `.part.mp3` atomically (`_mp3_batch_worker`).
+    - Quality selector: `128k`, `192k` (default), `256k`, `320k`, or `VBR Best (~245k)` (`-q:a 0`).
+    - Progress bar and cancel support; uses `TaskContext`, `_ui()`, and shared `_run_ffmpeg`.
   - **Task Queue tab**: Enqueue multiple compress or merge jobs and process them sequentially.
     - "+ Add Compress Job" / "+ Add Merge Job" buttons open configuration dialogs.
     - Scrollable job list showing status badges (Pending/Running/Done/Failed/Cancelled), type badges (COMPRESS/MERGE), and description.

@@ -1,7 +1,7 @@
 # Project Index — Tools
 
 ## Welcome
-Welcome to **Tools**, a suite of Python command-line utilities for FFmpeg-based video compression and audio/video stream multiplexing.
+Welcome to **Tools**, a suite of Python command-line and GUI utilities for FFmpeg-based video compression, audio/video stream multiplexing, and video clip concatenation.
 
 ## Documentation Index
 
@@ -15,6 +15,8 @@ Welcome to **Tools**, a suite of Python command-line utilities for FFmpeg-based 
   - [Implemented Features Index](file:///p:/Tools/docs/implemented/INDEX.md)
   - [2026-10-27 Media Tools Feature Record](file:///p:/Tools/docs/implemented/2026-10-27-media-tools.md)
   - [2026-11-05 GUI Application](file:///p:/Tools/docs/implemented/2026-11-05-gui-app.md)
+  - [2026-11-30 Join Clips Tab](file:///p:/Tools/docs/implemented/2026-11-30-join-clips-tab.md)
+  - [2026-11-30 MP4 to MP3 Tab](file:///p:/Tools/docs/implemented/2026-11-30-mp4-to-mp3-tab.md)
 - **Work Tracking**
   - [Roadmap](file:///p:/Tools/docs/planned/ROADMAP.md)
   - [Backlog](file:///p:/Tools/docs/planned/BACKLOG.md)
